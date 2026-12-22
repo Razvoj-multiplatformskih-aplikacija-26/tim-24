@@ -225,7 +225,9 @@ def render_existing(model_base64: str) -> dict:
     return {"previewBase64": base64.b64encode(output.getvalue()).decode(), **metadata}
 
 
-@app.function(image=image, gpu=GPU, volumes={"/models": weights}, min_containers=0, max_containers=1, scaledown_window=30, timeout=600, memory=24576, cpu=4)
+@app.function(image=image, gpu=GPU, volumes={"/models": weights},
+              min_containers=0, max_containers=1, single_use_containers=True,
+              timeout=600, memory=24576, cpu=4)
 def generate(payload: dict) -> dict:
     """The private gateway invokes this function; clients never receive Modal credentials."""
     global _state

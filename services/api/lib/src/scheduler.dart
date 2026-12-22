@@ -123,6 +123,7 @@ class JobScheduler {
         if (job['seed'] != null) 'seed': job['seed']
       };
       if (job['inputType'] != 'text_to_3d' &&
+          job['inputType'] != 'text_to_image' &&
           job['sourceImageFileId'] != null) {
         final file = await service.db.transaction((tx) => tx.one(
             'SELECT storage_key FROM stored_files WHERE id=@id AND deleted_at IS NULL',
@@ -171,13 +172,6 @@ class JobScheduler {
           throw const ApiFailure(
               422, 'jobMismatch', 'Rezultat nije namenjen ovom zahtevu.');
         }
-        final model = base64Decode(text(result, 'modelBase64')),
-            preview = base64Decode(text(result, 'previewBase64'));
-        if (!validGlb(model) ||
-            !HedrionService.validImage(preview, 'image/png')) {
-          throw const ApiFailure(502, 'invalidWorkerOutput',
-              'Worker nije vratio ispravan GLB i PNG pregled.');
-        }
         final assetRow = await tx.one(
             'SELECT data FROM assets WHERE id=@id AND deleted_at IS NULL',
             {'id': row['asset_id']});
@@ -185,47 +179,49 @@ class JobScheduler {
           throw const ApiFailure(404, 'assetDeleted', 'Model je obrisan.');
         }
         final jobData = jsonMap(row['data']);
+        final textToImage = jobData['inputType'] == 'text_to_image';
         final selectedProvider =
             jobData['modelProvider'] ?? jobData['provider'];
+        final modalModelMatches = textToImage
+            ? selectedProvider == HedrionService.qwenImageModel
+            : HedrionService.generationModelLabels
+                .containsKey(selectedProvider);
         if ((selectedProvider != null &&
                 result['provider'] != selectedProvider) ||
-            (service.generationProvider == 'modal' &&
-                !HedrionService.generationModelLabels
-                    .containsKey(selectedProvider))) {
+            (service.generationProvider == 'modal' && !modalModelMatches)) {
           throw const ApiFailure(502, 'invalidWorkerOutput',
               'Worker je vratio rezultat drugog modela.');
         }
-        Json? referenceFile;
-        if (result['referenceImageBase64'] != null) {
-          final reference = base64Decode(text(result, 'referenceImageBase64'));
-          if (!HedrionService.validImage(reference, 'image/png')) {
-            throw const ApiFailure(
-                502, 'invalidWorkerOutput', 'Referentna slika nije ispravna.');
-          }
-          referenceFile = await service.persistFile(
-              tx,
-              row['owner_id'] as String,
-              row['asset_id'] as String,
-              'source',
-              reference,
-              'image/png');
+        final output = textToImage
+            ? _workerPng(result['imageBase64'])
+            : base64Decode(text(result, 'modelBase64'));
+        if (!textToImage && !validGlb(output)) {
+          throw const ApiFailure(
+              502, 'invalidWorkerOutput', 'GLB rezultat nije ispravan.');
         }
-        final modelFile = await service.persistFile(
+        final preview =
+            textToImage ? null : _workerPng(result['previewBase64']);
+        final owner = row['owner_id'] as String;
+        final assetId = row['asset_id'] as String;
+        Json? referenceFile;
+        if (!textToImage && result['referenceImageBase64'] != null) {
+          final reference = _workerPng(result['referenceImageBase64']);
+          referenceFile = await service.persistFile(
+              tx, owner, assetId, 'source', reference, 'image/png');
+        }
+        final outputFile = await service.persistFile(
             tx,
-            row['owner_id'] as String,
-            row['asset_id'] as String,
-            'model',
-            model,
-            'model/gltf-binary');
-        final previewFile = await service.persistFile(
-            tx,
-            row['owner_id'] as String,
-            row['asset_id'] as String,
-            'preview',
-            preview,
-            'image/png');
+            owner,
+            assetId,
+            textToImage ? 'image' : 'model',
+            output,
+            textToImage ? 'image/png' : 'model/gltf-binary');
+        final previewFile = preview == null
+            ? outputFile
+            : await service.persistFile(
+                tx, owner, assetId, 'preview', preview, 'image/png');
         final json = jsonMap(assetRow['data'])
-          ..['outputFileId'] = modelFile['id']
+          ..['outputFileId'] = outputFile['id']
           ..['previewFileId'] = previewFile['id'];
         if (referenceFile != null) {
           json['sourceImageFileId'] = referenceFile['id'];
@@ -239,7 +235,7 @@ class JobScheduler {
         await service.saveAsset(tx, json);
         final data = jsonMap(row['data'])
           ..['provider'] = result['provider']
-          ..['outputFileId'] = modelFile['id']
+          ..['outputFileId'] = outputFile['id']
           ..['metadata'] = result['metadata']
           ..['metrics'] = result['metrics']
           ..['referenceImageMetrics'] = result['referenceImageMetrics'];
@@ -269,6 +265,20 @@ class JobScheduler {
           ..['updatedAt'] = service.now.toIso8601String();
         await service.saveAsset(tx, json);
       });
+}
+
+Uint8List _workerPng(Object? value) {
+  if (value is String &&
+      value.length <= ((HedrionService.maxUploadBytes + 2) ~/ 3) * 4) {
+    try {
+      final bytes = base64Decode(value);
+      if (HedrionService.validImage(bytes, 'image/png')) return bytes;
+    } on FormatException {
+      // Malformed base64 is an invalid worker result.
+    }
+  }
+  throw const ApiFailure(
+      502, 'invalidWorkerOutput', 'PNG rezultat nije ispravan.');
 }
 
 bool validGlb(Uint8List bytes) {

@@ -14,6 +14,12 @@ abstract interface class AssetRepository {
   Future<void> deleteAsset(AssetId id, int baseRevision);
 }
 
+/// Read projections are pushed by local storage. Refresh schedules remote work.
+abstract interface class WatchedAssetRepository implements AssetRepository {
+  Stream<List<Asset>> watchAssets();
+  Future<void> refresh();
+}
+
 abstract interface class PublicationRepository {
   Future<Asset> submitPublication(
     AssetId id, {

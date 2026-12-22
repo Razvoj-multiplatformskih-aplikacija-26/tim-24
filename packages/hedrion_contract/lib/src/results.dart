@@ -25,6 +25,7 @@ final class GenerationCapabilitiesDto {
   GenerationCapabilitiesDto({
     required this.imageTo3d,
     required this.textTo3d,
+    this.textToImage = false,
     required this.demo,
     this.provider,
     this.defaultModel,
@@ -32,7 +33,7 @@ final class GenerationCapabilitiesDto {
     Iterable<GenerationModelDto> generationModels = const [],
   }) : generationModels = List.unmodifiable(generationModels);
 
-  final bool imageTo3d, textTo3d, demo;
+  final bool imageTo3d, textTo3d, textToImage, demo;
   final String? provider, defaultModel, referenceImageProvider;
   final List<GenerationModelDto> generationModels;
 
@@ -43,6 +44,7 @@ final class GenerationCapabilitiesDto {
         referenceImageProvider: optionalString(json, 'referenceImageProvider'),
         imageTo3d: boolean(json, 'imageTo3d'),
         textTo3d: boolean(json, 'textTo3d'),
+        textToImage: boolean(json, 'textToImage'),
         demo: boolean(json, 'demo'),
         generationModels: json['generationModels'] == null
             ? const []
@@ -56,6 +58,7 @@ final class GenerationCapabilitiesDto {
     if (provider != null) 'provider': provider,
     'imageTo3d': imageTo3d,
     'textTo3d': textTo3d,
+    if (textToImage) 'textToImage': true,
     'demo': demo,
     if (defaultModel != null) 'defaultModel': defaultModel,
     if (referenceImageProvider != null)

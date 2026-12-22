@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:domain/domain.dart';
 import 'package:hedrion_api_client/hedrion_api_client.dart';
@@ -6,23 +7,55 @@ import 'package:http/testing.dart';
 import 'package:test/test.dart';
 
 final class MemoryDisk implements OfflinePersistence {
-  String? disk;
+  MemoryDisk([this.ownerId = 'owner']);
   @override
-  Future<Map<String, dynamic>?> read() async =>
-      disk == null ? null : jsonDecode(disk!) as Map<String, dynamic>;
+  final String ownerId;
+  bool full = false;
+  LocalLibrary library = LocalLibrary();
+  final changes = StreamController<LocalLibrary>.broadcast();
   @override
-  Future<void> write(Map<String, dynamic> snapshot) async {
-    disk = jsonEncode(snapshot);
+  Future<LocalLibrary> read() async => library;
+  @override
+  Stream<LocalLibrary> watch() async* {
+    yield library;
+    yield* changes.stream;
   }
+
+  @override
+  Future<void> transaction(void Function(LocalLibrary) callback) async {
+    if (full) throw StateError('disk full');
+    callback(library);
+    changes.add(library);
+  }
+
+  @override
+  Future<void> purgeSession() async {
+    library = LocalLibrary(pending: library.pending);
+    changes.add(library);
+  }
+
+  @override
+  Future<void> close() => changes.close();
 }
 
-final class Remote implements AssetRepository, SyncAssetRepository {
+final class Remote implements SyncAssetRepository {
+  bool offline = false;
+  bool dropResponse = false;
+  bool deleted = false;
+  final attempts = <Map<String, dynamic>>[];
+  Completer<void>? gate;
   Asset record = seedAssets(
     ownerId: const UserId('owner'),
   ).first.copyWith(favorite: false);
   final Map<String, Asset> applied = {};
   @override
-  Future<List<Asset>> loadAssets() async => [record];
+  Future<List<Asset>> loadAssets() async {
+    if (offline) {
+      throw const DomainException(DomainError(ErrorCode.unavailable));
+    }
+    return deleted ? [] : [record];
+  }
+
   @override
   Future<Asset> updateAsset(Asset asset, int baseRevision) async {
     if (record.revision != baseRevision) {
@@ -32,11 +65,31 @@ final class Remote implements AssetRepository, SyncAssetRepository {
   }
 
   @override
-  Future<Asset> syncAsset(
-    Asset asset,
-    int baseRevision, {
-    required String operationId,
-  }) async => applied[operationId] ??= await updateAsset(asset, baseRevision);
+  Future<SyncOutcome> sendEdit(PendingEdit edit) async {
+    attempts.add(edit.toJson());
+    await gate?.future;
+    if (offline) {
+      throw const DomainException(DomainError(ErrorCode.unavailable));
+    }
+    if (deleted) {
+      return const SyncOutcome.rejected(DomainError(ErrorCode.notFound), null);
+    }
+    if (applied.containsKey(edit.key)) {
+      return SyncOutcome.applied(applied[edit.key]!);
+    }
+    if (record.revision != edit.baseRevision) {
+      return SyncOutcome.rejected(
+        const DomainError(ErrorCode.revisionConflict),
+        record,
+      );
+    }
+    applied[edit.key] = record = edit.apply(record);
+    if (dropResponse) {
+      throw const DomainException(DomainError(ErrorCode.unavailable));
+    }
+    return SyncOutcome.applied(record);
+  }
+
   @override
   Future<Asset> createAsset(AssetDraft draft) async =>
       throw UnimplementedError();
@@ -55,6 +108,38 @@ final class Remote implements AssetRepository, SyncAssetRepository {
 
 void main() {
   test(
+    'failed local acknowledgement keeps key and distinguishes a storage problem',
+    () async {
+      final remote = Remote(), disk = MemoryDisk();
+      final cache = OfflineAssetRepository(
+        remote,
+        disk,
+        ownerId: const UserId('owner'),
+      );
+      await cache.initialize();
+      await cache.refresh();
+      final original = (await cache.loadAssets()).single;
+      await cache.updateAsset(
+        original.copyWith(favorite: true),
+        original.revision,
+      );
+      disk.full = true;
+      await cache.refresh();
+      expect(cache.failure?.code, ErrorCode.localStorage);
+      expect(cache.online, isTrue);
+      expect(cache.pendingCount, 1);
+      disk.full = false;
+      await cache.refresh();
+      expect(cache.pendingCount, 0);
+      expect(remote.attempts.last, remote.attempts.first);
+      expect(remote.record.revision, original.revision + 1);
+      expect(cache.failure, isNull);
+      await cache.close();
+      await disk.close();
+    },
+  );
+
+  test(
     'online metadata persists tags while offline edits never silently drop them',
     () async {
       final remote = Remote(), disk = MemoryDisk();
@@ -64,6 +149,7 @@ void main() {
         ownerId: const UserId('owner'),
       );
       await cache.initialize();
+      await cache.refresh();
       final original = (await cache.loadAssets()).single;
       final saved = await cache.updateAsset(
         original.copyWith(tags: ['drvo', 'igra'], projectId: 'project-1'),
@@ -71,7 +157,8 @@ void main() {
       );
       expect(remote.record.tags, ['drvo', 'igra']);
       expect(saved.projectId, 'project-1');
-      cache.online = false;
+      remote.offline = true;
+      await cache.refresh();
       await expectLater(
         cache.updateAsset(saved.copyWith(tags: ['novo']), saved.revision),
         throwsA(isA<DomainException>()),
@@ -151,109 +238,158 @@ void main() {
       client.close();
     },
   );
+  OfflineAssetRepository connect(Remote remote, MemoryDisk disk) =>
+      OfflineAssetRepository(remote, disk, ownerId: UserId(disk.ownerId));
+
   test(
-    'offline edits and durable outbox survive a new repository instance then sync',
+    'offline restart opens from disk and retries automatically on start',
     () async {
-      final disk = MemoryDisk();
-      final remote = Remote();
-      final first = OfflineAssetRepository(
-        remote,
-        disk,
-        ownerId: const UserId('owner'),
-      );
-      await first.initialize();
-      await first.loadAssets();
-      first.online = false;
+      final remote = Remote(), disk = MemoryDisk();
+      final first = connect(remote, disk);
+      await first.refresh();
+      final time = first.refreshedAt;
+      remote.offline = true;
+      await first.refresh();
+      expect(first.online, isFalse);
+      expect(first.refreshedAt, time);
       await first.updateAsset(
         remote.record.copyWith(title: 'Izmena bez mreže', favorite: true),
-        remote.record.revision,
+        1,
       );
-      expect(first.pendingCount, 1);
-      expect(remote.record.favorite, isFalse);
-      final restarted = OfflineAssetRepository(
-        remote,
-        disk,
-        ownerId: const UserId('owner'),
-      );
+      final key = first.pending.single.key;
+      expect(remote.attempts, isEmpty);
+      await first.close();
+      final restarted = connect(remote, disk);
       await restarted.initialize();
-      expect(restarted.pendingCount, 1);
       expect((await restarted.loadAssets()).single.title, 'Izmena bez mreže');
-      expect(await restarted.sync(), 1);
+      expect(restarted.pending.single.key, key);
+      remote.offline = false;
+      restarted.start();
+      await Future<void>.delayed(Duration.zero);
       expect(remote.record.favorite, isTrue);
+      expect(remote.applied.keys, [key]);
       expect(restarted.pendingCount, 0);
-      expect(remote.applied.length, 1);
+      await restarted.close();
     },
   );
+
   test(
-    'new browser revision produces persistent conflict and explicit reapply',
+    'lost response followed by another edit preserves the original key and body',
     () async {
-      final disk = MemoryDisk();
-      final remote = Remote();
-      final offline = OfflineAssetRepository(
-        remote,
-        disk,
-        ownerId: const UserId('owner'),
+      final remote = Remote(), disk = MemoryDisk();
+      final repo = connect(remote, disk);
+      await repo.refresh();
+      final first = await repo.updateAsset(
+        remote.record.copyWith(title: 'Prvo ime'),
+        1,
       );
-      await offline.initialize();
-      await offline.loadAssets();
-      offline.online = false;
-      await offline.updateAsset(
-        remote.record.copyWith(title: 'Telefon'),
-        remote.record.revision,
+      remote.dropResponse = true;
+      await repo.refresh();
+      expect(repo.online, isFalse);
+      expect(remote.record.revision, 2);
+      await repo.updateAsset(
+        first.copyWith(title: 'Drugo ime'),
+        first.revision,
       );
-      remote.record = remote.record.copyWith(title: 'Pregledač', revision: 2);
-      offline.online = true;
-      expect(await offline.sync(), 0);
-      expect(offline.conflicts.single.server.title, 'Pregledač');
-      expect((await offline.loadAssets()).single.title, 'Telefon');
-      final restarted = OfflineAssetRepository(
-        remote,
-        disk,
-        ownerId: const UserId('owner'),
-      );
-      await restarted.initialize();
-      expect(restarted.conflicts.length, 1);
-      await restarted.resolveConflict(remote.record.id, keepLocal: true);
-      expect(await restarted.sync(), 1);
-      expect(remote.record.title, 'Telefon');
+      await repo.close();
+      final restored = connect(remote, disk);
+      remote.dropResponse = false;
+      await Future.wait([restored.refresh(), restored.refresh()]);
+      expect(remote.attempts, hasLength(3));
+      expect(remote.attempts[1], remote.attempts[0]);
+      expect(remote.attempts[2]['key'], isNot(remote.attempts[0]['key']));
       expect(remote.record.revision, 3);
+      expect(remote.record.title, 'Drugo ime');
+      expect(restored.pendingCount, 0);
     },
   );
+
   test(
-    'discarding a conflict keeps server changes and user cache is isolated',
+    'first writer wins, rollback and a durable notice survive process restart',
     () async {
-      final disk = MemoryDisk();
-      final remote = Remote();
-      final offline = OfflineAssetRepository(
-        remote,
-        disk,
-        ownerId: const UserId('owner'),
+      final remote = Remote(), disk = MemoryDisk();
+      final repo = connect(remote, disk);
+      await repo.refresh();
+      final first = await repo.updateAsset(
+        remote.record.copyWith(title: 'Telefon'),
+        1,
       );
-      await offline.loadAssets();
-      offline.online = false;
-      await offline.updateAsset(remote.record.copyWith(title: 'Telefon'), 1);
-      remote.record = remote.record.copyWith(title: 'Pregledač', revision: 2);
-      offline.online = true;
-      await offline.sync();
-      await offline.resolveConflict(remote.record.id, keepLocal: false);
-      expect(offline.pendingCount, 0);
-      expect((await offline.loadAssets()).single.title, 'Pregledač');
-      final stranger = OfflineAssetRepository(
-        remote,
-        disk,
-        ownerId: const UserId('other'),
-      )..online = false;
-      await stranger.initialize();
-      expect(await stranger.loadAssets(), isEmpty);
+      await repo.updateAsset(first.copyWith(favorite: true), first.revision);
+      remote.record = remote.record.copyWith(
+        title: 'Drugi uređaj',
+        revision: 2,
+      );
+      await repo.refresh();
+      expect((await repo.loadAssets()).single.title, 'Drugi uređaj');
+      expect(repo.pendingCount, 0);
+      expect(repo.rejected, hasLength(2));
+      await repo.close();
+      final restarted = connect(remote, disk);
+      await restarted.initialize();
+      expect(restarted.rejected.first.reason.code, ErrorCode.revisionConflict);
+      await restarted.refresh();
+      expect(remote.attempts, hasLength(1));
+      await restarted.acknowledge(restarted.rejected.first.edit.key);
+      expect(restarted.rejected.length, 1);
     },
   );
+
+  test(
+    'deletion is final and stays visible in history after the model disappears',
+    () async {
+      final remote = Remote(), disk = MemoryDisk();
+      final repo = connect(remote, disk);
+      await repo.refresh();
+      await repo.updateAsset(remote.record.copyWith(title: 'Izmenjen'), 1);
+      remote.deleted = true;
+      await repo.refresh();
+      await repo.refresh();
+      expect(remote.attempts, hasLength(1));
+      expect(await repo.loadAssets(), isEmpty);
+      expect(repo.pending, isEmpty);
+      expect(repo.rejected.single.reason.code, ErrorCode.notFound);
+    },
+  );
+
+  test('logout during sync leaves only immutable work for its owner', () async {
+    final remote = Remote(), disk = MemoryDisk();
+    final repo = connect(remote, disk);
+    await repo.refresh();
+    await repo.updateAsset(remote.record.copyWith(title: 'Izmenjen'), 1);
+    remote.gate = Completer<void>();
+    final sending = repo.refresh();
+    await Future<void>.delayed(Duration.zero);
+    await repo.close(logout: true);
+    remote.gate!.complete();
+    await sending;
+    expect(disk.library.assets, isEmpty);
+    expect(disk.library.refreshedAt, isNull);
+    expect(disk.library.pending.length, 1);
+    expect(
+      () => OfflineAssetRepository(
+        remote,
+        disk,
+        ownerId: const UserId('stranger'),
+      ),
+      throwsArgumentError,
+    );
+    final stranger = connect(remote, MemoryDisk('stranger'));
+    await stranger.refresh();
+    expect(await stranger.loadAssets(), isEmpty);
+    expect(stranger.pendingCount, 0);
+    final owner = connect(remote, disk);
+    await owner.refresh();
+    expect((await owner.loadAssets()).single.title, 'Izmenjen');
+    expect(remote.applied.length, 1);
+  });
+
   test('generation is explicitly unavailable offline', () async {
     final remote = Remote();
     final offline = OfflineAssetRepository(
       remote,
       MemoryDisk(),
       ownerId: const UserId('owner'),
-    )..online = false;
+    );
     await expectLater(
       offline.transitionAsset(
         remote.record.id,

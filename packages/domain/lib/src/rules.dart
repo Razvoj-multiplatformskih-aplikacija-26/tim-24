@@ -13,12 +13,17 @@ enum ErrorCode {
   dailyTransferQuotaExceeded,
   storageQuotaExceeded,
   revisionConflict,
+  idempotencyConflict,
   notFound,
   unavailable,
+  localStorage,
   unauthenticated,
   sessionExpired,
   backofficeRoleRequired,
   activeJobLimit,
+  invalidCollaboratorEmail,
+  collaboratorUnavailable,
+  cannotShareWithSelf,
   serverRuleRejected,
   unsupportedInput,
 }
@@ -82,16 +87,24 @@ String errorMessage(DomainError error) => switch (error.code) {
     'Dnevna kvota prenosa fajlova je popunjena (najviše ${_byteLimit(error, 1000000000)}).',
   ErrorCode.storageQuotaExceeded =>
     'Nema dovoljno prostora u zajedničkom skladištu (najviše ${_byteLimit(error, 10000000000)}).',
+  ErrorCode.idempotencyConflict =>
+    'Server je već primio drugačiji zahtev pod istom oznakom. Proverite sačuvane podatke pre nove izmene.',
   ErrorCode.revisionConflict =>
     'Model je u međuvremenu izmenjen. Osvežite podatke i ponovite izmenu.',
   ErrorCode.notFound => 'Traženi zapis ne postoji.',
-  ErrorCode.unavailable => 'Veza nije dostupna. Pokušajte ponovo.',
+  ErrorCode.unavailable => 'Nema veze sa serverom. Pokušajte ponovo.',
+  ErrorCode.localStorage =>
+    'Lokalna baza nije dostupna. Proverite slobodan prostor i pokušajte ponovo.',
   ErrorCode.unauthenticated => 'Prijavite se da biste nastavili.',
   ErrorCode.sessionExpired => 'Sesija je istekla. Prijavite se ponovo.',
   ErrorCode.backofficeRoleRequired =>
     'Backoffice je namenjen moderatorima i administratorima.',
   ErrorCode.activeJobLimit =>
     'Već imate aktivan zahtev. Sačekajte njegov završetak.',
+  ErrorCode.invalidCollaboratorEmail => 'Unesi ispravnu imejl adresu.',
+  ErrorCode.collaboratorUnavailable =>
+    'Na toj adresi nema aktivnog kreatora. Proveri imejl ili zamoli saradnika da se registruje.',
+  ErrorCode.cannotShareWithSelf => 'Već si vlasnik ovog modela.',
   ErrorCode.serverRuleRejected =>
     'Akcija trenutno nije dozvoljena. Osvežite podatke i pokušajte ponovo.',
   ErrorCode.unsupportedInput =>
@@ -156,6 +169,15 @@ Validation<Asset> validateAssetOwnership(Asset asset, Actor actor) =>
     canManageAsset(asset, actor)
     ? Valid(asset)
     : const Invalid(DomainError(ErrorCode.notFound));
+
+Validation<String> validateCollaboratorEmail(String input) {
+  final email = input.trim().toLowerCase();
+  if (email.length > 254 ||
+      !RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(email)) {
+    return const Invalid(DomainError(ErrorCode.invalidCollaboratorEmail));
+  }
+  return Valid(email);
+}
 
 const titleMinLength = 3;
 const titleMaxLength = 60;

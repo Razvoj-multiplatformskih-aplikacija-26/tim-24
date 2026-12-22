@@ -32,10 +32,8 @@ void main() {
       final migration = await localMigration.exists()
           ? localMigration
           : File('../../infrastructure/migrations/001_initial.sql');
-      for (final statement in (await migration.readAsString()).split(';')) {
-        if (statement.trim().isNotEmpty) await admin.execute(statement);
-      }
       db = Database(Pool.withUrl(url), schema: schema);
+      await migrateDatabase(db, migration);
       objects =
           await Directory.systemTemp.createTemp('hedrion-api-integration-');
       service = HedrionService(db, objects.path, clock: () => current);
@@ -563,6 +561,73 @@ void main() {
       final usage =
           await db.transaction((tx) => tx.one('SELECT * FROM daily_usage'));
       expect(usage!['accepted_generations'], 1);
+    });
+    test('Text to Image stores one private PNG for both preview and download',
+        () async {
+      final real = HedrionService(db, objects.path,
+          clock: () => current,
+          generationProvider: 'modal',
+          enabledGenerationModels: []);
+      final jobs = JobScheduler(real,
+          workerUrl: 'http://127.0.0.1:1',
+          workerSecret: 'test-worker-secret-at-least-32-characters');
+      final realApi = HttpApi(real, jobs,
+          workerSecret: 'test-worker-secret-at-least-32-characters');
+      final assetId = (await draft(a))['id'] as String;
+      final token = await sessionFor(a);
+      Future<relic.Response> get(String path) =>
+          realApi.handler(makeRequest('GET', Uri.parse('http://localhost$path'),
+              headers: {'authorization': 'Bearer $token'}));
+
+      expect(real.generationCapabilities.textToImage, isTrue);
+      expect(real.generationCapabilities.textTo3d, isFalse);
+      final response = await realApi.handler(makeRequest('POST',
+          Uri.parse('http://localhost/api/v1/assets/$assetId/generations'),
+          headers: {
+            'authorization': 'Bearer $token',
+            'content-type': 'application/json',
+            'idempotency-key': 'standalone-image'
+          },
+          body: jsonEncode({
+            'baseRevision': 1,
+            'inputType': 'text_to_image',
+            'sourcePrompt': 'A brass clockwork owl',
+            'seed': 19,
+          })));
+      expect(response.statusCode, 202);
+      final accepted = jsonMap(jsonDecode(await response.readAsString()));
+      expect(accepted['asset']['outputMime'], 'image/png');
+      expect(accepted['job']['modelProvider'], HedrionService.qwenImageModel);
+      final jobId = accepted['job']['id'] as String;
+      expect((await jobs.claim())?['id'], jobId);
+      await expectLater(
+          jobs.complete(jobId, {
+            'jobId': jobId,
+            'provider': HedrionService.qwenImageModel,
+            'imageBase64': 'not valid base64!'
+          }),
+          throwsA(isA<ApiFailure>()
+              .having((e) => e.code, 'code', 'invalidWorkerOutput')));
+      final png = image.encodePng(image.Image(width: 4, height: 4));
+      await jobs.complete(jobId, {
+        'jobId': jobId,
+        'provider': HedrionService.qwenImageModel,
+        'imageBase64': base64Encode(png),
+      });
+      final result = await real.getAsset(a, assetId);
+      expect(result['lifecycle'], 'ready');
+      expect(result['outputMime'], 'image/png');
+      final fileId = result['outputFileId'] as String;
+      expect(result['previewFileId'], fileId);
+      expect(await objects.list().length, 1);
+      await expectLater(real.fileInfo(b, fileId), throwsA(isA<ApiFailure>()));
+
+      final link = await get('/api/v1/assets/$assetId/download-url');
+      final download = jsonMap(jsonDecode(await link.readAsString()));
+      expect(download['mime'], 'image/png');
+      final file = await get(download['url'] as String);
+      expect(file.statusCode, 200);
+      expect(await file.read().expand((chunk) => chunk).toList(), png);
     });
     test(
         'HTTP retry preserves failed Modal model and seed instead of the default',
@@ -1375,6 +1440,166 @@ void main() {
       expect(results[1], containsPair('code', 'revisionConflict'));
       expect(results[1],
           containsPair('details', {'currentRevision': saved['revision']}));
+    });
+
+    test('owners grant and revoke real per-model access over HTTP', () async {
+      final model = await ready(a);
+      final id = model['id'] as String;
+      await draft(a);
+      final owner = await sessionFor(a), editor = await sessionFor(b);
+      Future<({int status, Json data})> call(String token, String method,
+          {String? email}) async {
+        final url = 'http://localhost/api/v1/assets/$id/collaborators';
+        final response = await api.handler(makeRequest(
+            method, Uri.parse(method == 'DELETE' ? '$url/${b.id}' : url),
+            headers: {
+              'authorization': 'Bearer $token',
+              'content-type': 'application/json'
+            },
+            body: email == null ? null : jsonEncode({'email': email})));
+        return (
+          status: response.statusCode,
+          data: jsonMap(jsonDecode(await response.readAsString()))
+        );
+      }
+
+      expect((await call(owner, 'GET')).data['collaborators'], isEmpty);
+      for (final entry in {
+        'bad-address': 'invalidCollaboratorEmail',
+        a.email: 'cannotShareWithSelf',
+        moderator.email: 'collaboratorUnavailable',
+        'missing@example.test': 'collaboratorUnavailable',
+      }.entries) {
+        final denied = await call(owner, 'POST', email: entry.key);
+        expect(denied.data['code'], entry.value);
+      }
+      expect(await service.listAssets(b), isEmpty);
+      for (final email in ['  B@EXAMPLE.TEST  ', b.email]) {
+        final response = await call(owner, 'POST', email: email);
+        expect(response.status, 200);
+        expect(response.data['collaborators'], [
+          {'id': b.id, 'displayName': b.displayName, 'email': b.email}
+        ]);
+      }
+      expect((await call(owner, 'GET')).data['collaborators'], hasLength(1));
+      final shared = (await service.listAssets(b)).single;
+      expect(shared['ownerName'], a.displayName);
+      expect(shared['outputFileId'], isNull);
+      expect(shared['previewFileId'], isNull);
+      expect((await service.getAsset(a, id))['outputFileId'], isNotNull);
+      for (final route in ['upload-url', 'download-url']) {
+        final upload = route == 'upload-url';
+        final result = await api.handler(makeRequest(upload ? 'POST' : 'GET',
+            Uri.parse('http://localhost/api/v1/assets/$id/$route'),
+            headers: {
+              'authorization': 'Bearer $editor',
+              'content-type': 'application/json'
+            },
+            body: upload
+                ? jsonEncode({'byteLength': 256, 'mime': 'image/png'})
+                : null));
+        expect(result.statusCode, 404);
+        expect(jsonDecode(await result.readAsString())['code'], 'notFound');
+      }
+      for (final method in ['GET', 'POST', 'DELETE']) {
+        expect(
+            (await call(editor, method,
+                    email: method == 'POST' ? a.email : null))
+                .status,
+            anyOf(403, 404));
+      }
+      expect((await call(owner, 'DELETE')).data['collaborators'], isEmpty);
+      expect(await service.listAssets(b), isEmpty);
+      await expectLater(
+          service
+              .updateAsset(b, id, {'title': 'Kasna izmena', 'baseRevision': 1}),
+          throwsA(isA<ApiFailure>().having((e) => e.status, 'status', 404)));
+      expect((await service.getAsset(a, id))['title'], model['title']);
+    });
+
+    test(
+        'KT3: two creators converge, including racing replay, refusal and identical intent',
+        () async {
+      final asset = await draft(a);
+      final id = asset['id'] as String;
+      final first = await sessionFor(a), second = await sessionFor(b);
+      await service.addCollaborator(a, id, b.email);
+      expect((await service.listAssets(b)).single['shared'], isTrue);
+      expect(await service.listAssets(moderator), isEmpty);
+      await expectLater(service.deleteAsset(b, id, {'baseRevision': 1}),
+          throwsA(isA<ApiFailure>()));
+      await expectLater(
+          service.updateAsset(b, id, {'baseRevision': 1, 'category': 'nature'}),
+          throwsA(isA<ApiFailure>().having((e) => e.status, 'status', 403)));
+
+      Future<Json> send(String token, String key, String title,
+          {int revision = 1}) async {
+        final response = await api.handler(makeRequest(
+            'POST', Uri.parse('http://localhost/api/v1/sync/operations'),
+            headers: {
+              'authorization': 'Bearer $token',
+              'content-type': 'application/json',
+              'idempotency-key': key
+            },
+            body: jsonEncode({
+              'operations': [
+                {
+                  'clientOperationId': key,
+                  'entityId': id,
+                  'operation': 'updateAsset',
+                  'baseRevision': revision,
+                  'payload': {
+                    'title': title,
+                    'description': '',
+                    'favorite': false
+                  }
+                }
+              ]
+            })));
+        expect(response.statusCode, 200);
+        return jsonMap(
+            (jsonDecode(await response.readAsString())['results'] as List)
+                .single);
+      }
+
+      const key = 'android-operation-1';
+      final pair = await Future.wait([
+        send(first, key, 'Timski toranj'),
+        send(first, key, 'Timski toranj')
+      ]);
+      expect(pair[0]['status'], 'applied');
+      expect(pair[1], pair[0]);
+      expect(pair[0]['asset']['revision'], 2);
+      expect((await send(first, key, 'Drugi zahtev'))['code'],
+          'idempotencyConflict');
+      final rejected = await send(second, 'second-phone-1', 'Druga verzija');
+      expect(rejected['code'], 'revisionConflict');
+      expect(rejected['asset']['title'], 'Timski toranj');
+      final same = await send(second, 'second-phone-2', '  Timski toranj  ');
+      expect(same['status'], 'applied');
+      expect(same['asset']['revision'], 2);
+      expect((await send(second, 'second-phone-3', 'X', revision: 2))['code'],
+          'invalidTitle');
+      expect((await service.getAsset(a, id))['revision'], 2);
+      expect((await service.getAsset(b, id))['title'], 'Timski toranj');
+      await send(second, 'second-phone-4', 'Treća verzija', revision: 2);
+      expect(await send(first, key, 'Timski toranj'), pair[0]);
+      expect(await send(second, 'second-phone-1', 'Druga verzija'), rejected);
+      expect((await service.getAsset(a, id))['revision'], 3);
+      expect((await service.getAsset(b, id))['title'], 'Treća verzija');
+      final agreed = await service.updateAsset(a, id, {
+        'baseRevision': 2,
+        'title': 'Treća verzija',
+        'description': '',
+        'favorite': false,
+        'category': 'props',
+        'tags': [],
+        'projectId': null,
+      });
+      expect(agreed['revision'], 3);
+      final rows = await db.transaction((tx) => tx.query(
+          "SELECT * FROM idempotent_commands WHERE actor_id='a' AND command_key='sync:android-operation-1'"));
+      expect(rows, hasLength(1));
     });
 
     test('raw HTTP denies creator decisions and foreign modifying requests',

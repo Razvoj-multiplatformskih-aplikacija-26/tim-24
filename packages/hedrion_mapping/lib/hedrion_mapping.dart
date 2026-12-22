@@ -10,11 +10,14 @@ AssetDto assetToDto(Asset value) => AssetDto(
   projectId: value.projectId,
   tags: value.tags,
   favorite: value.favorite,
+  shared: value.shared,
+  ownerName: value.ownerName,
   lifecycle: value.lifecycle.name,
   createdAt: value.createdAt,
   updatedAt: value.updatedAt,
   revision: value.revision,
   outputFileId: value.outputFileId,
+  outputMime: value.outputMime,
   previewFileId: value.previewFileId,
   rejectionReason: value.rejectionReason,
   allowDownload: value.allowDownload,
@@ -30,6 +33,8 @@ Asset assetFromDto(AssetDto value) => Asset(
   projectId: value.projectId,
   tags: value.tags,
   favorite: value.favorite,
+  shared: value.shared,
+  ownerName: value.ownerName,
   lifecycle:
       AssetLifecycle.values
           .where((v) => v.name == value.lifecycle)
@@ -39,6 +44,7 @@ Asset assetFromDto(AssetDto value) => Asset(
   updatedAt: value.updatedAt.toUtc(),
   revision: value.revision,
   outputFileId: value.outputFileId,
+  outputMime: value.outputMime,
   previewFileId: value.previewFileId,
   rejectionReason: value.rejectionReason,
   allowDownload: value.allowDownload,
@@ -96,7 +102,7 @@ DomainError errorFromDto(ApiErrorDto value, {int? status}) {
     'unauthorized' => 'unauthenticated',
     'moderatorrequired' => 'forbidden',
     'assetnotfound' || 'submissionnotfound' => 'notFound',
-    'alreadyreviewed' || 'idempotencyconflict' => 'revisionConflict',
+    'alreadyreviewed' => 'revisionConflict',
     'reasonrequired' => 'rejectionReasonRequired',
     _ => value.code,
   };

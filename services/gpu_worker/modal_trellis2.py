@@ -127,7 +127,9 @@ def check_environment() -> dict:
     return {"imports": checks, "torch": torch.__version__, "weightsReady": Path("/weights/READY").exists(), "gpuRequested": "L40S", "gpuRuntimeVerified": False}
 
 
-@app.function(image=image, gpu="L40S", volumes={"/weights": volume}, secrets=secrets, cpu=4, memory=65536, timeout=1200, min_containers=0, max_containers=1, scaledown_window=30)
+@app.function(image=image, gpu="L40S", volumes={"/weights": volume},
+              secrets=secrets, cpu=4, memory=65536, timeout=1200,
+              min_containers=0, max_containers=1, single_use_containers=True)
 def generate(payload: dict) -> dict:
     import tempfile
     import torch

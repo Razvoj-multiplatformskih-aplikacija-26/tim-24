@@ -9,6 +9,7 @@ workspace:
   - packages/platform_session
   - packages/blocs
   - packages/hedrion_api_client
+  - plugins/hedrion_gpu
   - apps/mobile
   - apps/backoffice
   - apps/public_web

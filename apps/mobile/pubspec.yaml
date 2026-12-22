@@ -19,7 +19,9 @@ dependencies:
   file_selector: ^1.1.0
   hedrion_api_client: any
   platform_session: any
-  sqflite: ^2.4.5
+  drift: ^2.31.0
+  path_provider: ^2.1.6
+  hedrion_gpu: any
   flutter_secure_storage: ^11.2.0
   share_plus: ^13.3.1
   model_viewer_plus: ^1.10.0

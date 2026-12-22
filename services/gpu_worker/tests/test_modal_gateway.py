@@ -155,6 +155,28 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(output["referenceImageMetrics"]["inference_ms"], 20)
         self.assertEqual(output["metadata"]["referenceImageProvider"], "qwen_image_21_turbo")
 
+    def test_text_to_image_invokes_qwen_once_and_returns_only_png(self):
+        calls = []
+        png = payload()["sourceImageBase64"]
+
+        def invoke(app_name, data):
+            calls.append((app_name, data))
+            return {"jobId": data["jobId"], "provider": "qwen_image_21_turbo",
+                    "imageBase64": png, "imageMime": "image/png",
+                    "metrics": {"inference_ms": 20}}
+
+        request = payload(inputType="text_to_image", modelProvider="qwen_image_21_turbo",
+                          sourcePrompt="A brass owl", sourceImageBase64=None, seed=19)
+        result = execute_pipeline(request, invoke)
+        self.assertEqual(calls, [("hedrion-qwen-image", {
+            "jobId": "test_job", "ownerId": "creator_a",
+            "sourcePrompt": "A brass owl", "seed": 19,
+        })])
+        self.assertEqual(result["imageBase64"], png)
+        self.assertNotIn("modelBase64", result)
+        with self.assertRaises(WorkerError):
+            validate_payload({**request, "modelProvider": "trellis2"})
+
     def test_invalid_model_result_never_succeeds(self):
         def invoke(_, data):
             return {**generated(data), "modelBase64": base64.b64encode(b"not glb").decode()}

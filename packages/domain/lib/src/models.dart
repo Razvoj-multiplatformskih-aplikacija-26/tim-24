@@ -66,8 +66,11 @@ final class Asset {
     this.projectId,
     List<String> tags = const [],
     this.favorite = false,
+    this.shared = false,
+    this.ownerName,
     this.revision = 1,
     this.outputFileId,
+    this.outputMime,
     this.previewFileId,
     this.rejectionReason,
     this.allowDownload = false,
@@ -81,17 +84,21 @@ final class Asset {
   final String category;
   final String? projectId;
   final List<String> tags;
+  final bool shared;
+  final String? ownerName;
   final bool favorite;
   final AssetLifecycle lifecycle;
   final DateTime createdAt;
   final DateTime updatedAt;
   final int revision;
   final String? outputFileId;
+  final String? outputMime;
   final String? previewFileId;
   final String? rejectionReason;
   final bool allowDownload;
   final AssetLicense license;
   bool get hasOutput => outputFileId != null && outputFileId!.isNotEmpty;
+  bool get isImage => outputMime == 'image/png';
 
   Asset copyWith({
     String? title,
@@ -105,6 +112,7 @@ final class Asset {
     DateTime? updatedAt,
     int? revision,
     String? outputFileId,
+    String? outputMime,
     String? previewFileId,
     String? rejectionReason,
     bool? allowDownload,
@@ -118,11 +126,14 @@ final class Asset {
     projectId: clearProject ? null : projectId ?? this.projectId,
     tags: tags ?? this.tags,
     favorite: favorite ?? this.favorite,
+    shared: shared,
+    ownerName: ownerName,
     lifecycle: lifecycle ?? this.lifecycle,
     createdAt: createdAt,
     updatedAt: updatedAt ?? this.updatedAt,
     revision: revision ?? this.revision,
     outputFileId: outputFileId ?? this.outputFileId,
+    outputMime: outputMime ?? this.outputMime,
     previewFileId: previewFileId ?? this.previewFileId,
     rejectionReason: rejectionReason ?? this.rejectionReason,
     allowDownload: allowDownload ?? this.allowDownload,
@@ -138,11 +149,14 @@ final class Asset {
     'projectId': projectId,
     'tags': tags,
     'favorite': favorite,
+    if (shared) 'shared': true,
+    if (ownerName != null) 'ownerName': ownerName,
     'lifecycle': lifecycle.name,
     'createdAt': createdAt.toUtc().toIso8601String(),
     'updatedAt': updatedAt.toUtc().toIso8601String(),
     'revision': revision,
     'outputFileId': outputFileId,
+    if (outputMime != null) 'outputMime': outputMime,
     'previewFileId': previewFileId,
     'rejectionReason': rejectionReason,
     'allowDownload': allowDownload,
@@ -158,11 +172,14 @@ final class Asset {
     projectId: json['projectId'] as String?,
     tags: (json['tags'] as List<dynamic>? ?? []).cast<String>(),
     favorite: json['favorite'] as bool? ?? false,
+    shared: json['shared'] == true,
+    ownerName: json['ownerName'] as String?,
     lifecycle: AssetLifecycle.values.byName(json['lifecycle'] as String),
     createdAt: DateTime.parse(json['createdAt'] as String).toUtc(),
     updatedAt: DateTime.parse(json['updatedAt'] as String).toUtc(),
     revision: json['revision'] as int? ?? 1,
     outputFileId: json['outputFileId'] as String?,
+    outputMime: json['outputMime'] as String?,
     previewFileId: json['previewFileId'] as String?,
     rejectionReason: json['rejectionReason'] as String?,
     allowDownload: json['allowDownload'] as bool? ?? false,

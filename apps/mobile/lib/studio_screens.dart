@@ -6,6 +6,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:go_router/go_router.dart';
 import 'package:share_plus/share_plus.dart';
 import 'app_connection.dart';
+import 'collaborators_dialog.dart';
 import 'asset_preview.dart';
 import 'studio_theme.dart';
 import 'studio_chrome.dart';
@@ -16,6 +17,8 @@ import 'generation_request.dart';
 import 'reference_image_button.dart';
 import 'asset_fields.dart';
 import 'project_filter.dart';
+import 'sync_panel.dart';
+import 'texture_inspector.dart';
 
 class LibraryScreen extends StatefulWidget {
   const LibraryScreen({
@@ -31,7 +34,15 @@ class LibraryScreen extends StatefulWidget {
 class _LibraryScreenState extends State<LibraryScreen> {
   String query = '', category = 'all', project = 'all';
   AssetLifecycle? status;
-  bool favorite = false;
+  bool favorite = false, sharedWithMe = false;
+
+  void _selectScope(bool shared) => setState(() {
+    sharedWithMe = shared;
+    status = null;
+    favorite = false;
+    project = category = 'all';
+  });
+
   @override
   Widget build(BuildContext context) => StudioShell(
     title: widget.projectsOnly
@@ -58,9 +69,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
             ),
           );
         }
+        final account = StudioConnection.maybeOf(context)?.user?['id'];
         final assets = state.assets
             .where(
               (a) =>
+                  (!sharedWithMe || (a.shared && a.ownerId.value != account)) &&
+                  (!widget.submissionsOnly ||
+                      account == null ||
+                      a.ownerId.value == account) &&
                   '${a.title} ${a.description} ${a.tags.join(' ')}'
                       .toLowerCase()
                       .contains(query.toLowerCase()) &&
@@ -80,6 +96,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
             .toList();
         final categories = state.assets.map((a) => a.category).toSet().toList()
           ..sort();
+        if (category != 'all' && !categories.contains(category)) {
+          categories.add(category);
+        }
         return CustomScrollView(
           slivers: [
             if (state.error != null)
@@ -128,12 +147,17 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       children: [
                         FilterChip(
                           label: const Text('Svi modeli'),
-                          selected: status == null && !favorite,
-                          onSelected: (_) => setState(() {
-                            status = null;
-                            favorite = false;
-                          }),
+                          selected:
+                              status == null && !favorite && !sharedWithMe,
+                          onSelected: (_) => _selectScope(false),
                         ),
+                        if (!widget.submissionsOnly && account != null)
+                          FilterChip(
+                            label: const Text('Podeljeno sa mnom'),
+                            avatar: const Icon(Icons.group_outlined, size: 16),
+                            selected: sharedWithMe,
+                            onSelected: _selectScope,
+                          ),
                         FilterChip(
                           label: const Text('Omiljeni'),
                           avatar: const Icon(Icons.star_outline, size: 16),
@@ -207,7 +231,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                           .clamp(1, 5),
                       mainAxisSpacing: 18,
                       crossAxisSpacing: 18,
-                      mainAxisExtent: 346,
+                      mainAxisExtent: 364,
                     ),
                     itemCount: assets.length,
                     itemBuilder: (context, index) =>
@@ -235,7 +259,26 @@ class _AssetCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            StudioPreview(asset: asset),
+            if ((asset.previewFileId == null &&
+                StudioConnection.maybeOf(context)?.workflows.supportsSamples ==
+                    false))
+              Container(
+                height: 170,
+                width: double.infinity,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(10),
+                  color: background,
+                ),
+                child: Icon(
+                  asset.shared
+                      ? Icons.group_outlined
+                      : Icons.view_in_ar_outlined,
+                  color: muted,
+                  size: 44,
+                ),
+              )
+            else
+              StudioPreview(asset: asset),
             Padding(
               padding: const EdgeInsets.fromLTRB(5, 14, 5, 6),
               child: Row(
@@ -292,8 +335,16 @@ class _AssetCard extends StatelessWidget {
             const SizedBox(height: 6),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 5),
+              child: EditStatus(asset),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 5),
               child: Text(
-                'Kreirano ${asset.createdAt.toLocal().toIso8601String().split('T').first}',
+                asset.ownerName != null
+                    ? 'Vlasnik · ${asset.ownerName}'
+                    : 'Kreirano ${asset.createdAt.toLocal().toIso8601String().split('T').first}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style: const TextStyle(color: muted, fontSize: 10),
               ),
             ),
@@ -324,6 +375,16 @@ class AssetDetailScreen extends StatelessWidget {
           );
         }
         final asset = matches.first;
+        final connection = StudioConnection.maybeOf(context);
+        final editor =
+            asset.shared && asset.ownerId.value != connection?.user?['id'];
+        final network = connection?.workflows.online ?? true;
+        final waiting =
+            connection?.offline?.pending.any(
+              (e) => e.assetId == asset.id.value,
+            ) ??
+            false;
+        final allowActions = !editor && network && !waiting;
         return SingleChildScrollView(
           padding: const EdgeInsets.all(24),
           child: Center(
@@ -349,34 +410,49 @@ class AssetDetailScreen extends StatelessWidget {
                             ?.copyWith(fontWeight: FontWeight.w700),
                       ),
                       StatusBadge(asset.lifecycle),
+                      EditStatus(asset),
                     ],
                   ),
+                  if (editor)
+                    Text(
+                      '${asset.ownerName == null ? '' : 'Vlasnik · ${asset.ownerName}\n'}Kao saradnik možeš da menjaš naziv, opis i timski favorit.',
+                      style: const TextStyle(color: muted),
+                    ),
+                  if (!network)
+                    const Text(
+                      'Pregled fajlova, generisanje i objavljivanje zahtevaju vezu.',
+                      style: TextStyle(color: muted),
+                    ),
                   if (asset.previewFileId != null) ...[
                     const SizedBox(height: 18),
                     StudioPreview(asset: asset, height: 380, interactive: true),
                     const SizedBox(height: 12),
-                    Text(
-                      StudioConnection.maybeOf(
-                                context,
-                              )?.workflows.supportsSamples !=
-                              false
-                          ? 'Demo ilustracija modela'
-                          : '3D pregled · prevuci za rotaciju, približi za detalje',
-                      style: const TextStyle(color: muted, fontSize: 12),
-                    ),
+                    if (network && !asset.isImage)
+                      Text(
+                        StudioConnection.maybeOf(
+                                  context,
+                                )?.workflows.supportsSamples !=
+                                false
+                            ? 'Demo ilustracija modela'
+                            : '3D pregled · prevuci za rotaciju, približi za detalje',
+                        style: const TextStyle(color: muted, fontSize: 12),
+                      ),
                   ],
                   const SizedBox(height: 24),
                   Wrap(
                     spacing: 10,
                     runSpacing: 10,
                     children: [
-                      if (asset.outputFileId != null &&
+                      if (network &&
+                          asset.outputFileId != null &&
                           StudioConnection.maybeOf(
                                 context,
                               )?.workflows.supportsFiles ==
                               true)
                         _DownloadButton(asset: asset),
-                      if ([
+                      if (allowActions &&
+                          !asset.isImage &&
+                          [
                             AssetLifecycle.draft,
                             AssetLifecycle.failed,
                           ].contains(asset.lifecycle) &&
@@ -408,15 +484,45 @@ class AssetDetailScreen extends StatelessWidget {
                           asset.favorite ? 'Ukloni iz omiljenih' : 'Omiljeni',
                         ),
                       ),
-                      if ([
-                        AssetLifecycle.draft,
-                        AssetLifecycle.failed,
-                      ].contains(asset.lifecycle))
+                      if (connection?.client != null &&
+                          connection?.user?['role'] == 'creator' &&
+                          asset.ownerId.value == connection?.user?['id'])
+                        OutlinedButton.icon(
+                          icon: const Icon(Icons.group_add_outlined),
+                          label: Text(
+                            network ? 'Saradnici' : 'Saradnici · potrebna veza',
+                          ),
+                          onPressed: !network || state.busy
+                              ? null
+                              : () {
+                                  final bloc = context.read<AssetBloc>();
+                                  showDialog<void>(
+                                    context: context,
+                                    builder: (_) => CollaboratorsDialog(
+                                      client: connection!.client!,
+                                      asset: asset,
+                                      onChanged: () {
+                                        if (!bloc.isClosed) {
+                                          bloc.add(const LoadAssets());
+                                        }
+                                      },
+                                    ),
+                                  );
+                                },
+                        ),
+                      if (!asset.isImage) const TextureInspector(),
+                      if (allowActions &&
+                          [
+                            AssetLifecycle.draft,
+                            AssetLifecycle.failed,
+                          ].contains(asset.lifecycle))
                         AssetGenerationButton(
                           asset: asset,
                           disabled: state.busy,
                         ),
-                      if (asset.lifecycle == AssetLifecycle.ready)
+                      if (allowActions &&
+                          !asset.isImage &&
+                          asset.lifecycle == AssetLifecycle.ready)
                         FilledButton.icon(
                           onPressed: state.busy
                               ? null
@@ -424,7 +530,8 @@ class AssetDetailScreen extends StatelessWidget {
                           icon: const Icon(Icons.public),
                           label: const Text('Predloži za javnu biblioteku'),
                         ),
-                      if (asset.lifecycle == AssetLifecycle.rejected)
+                      if (allowActions &&
+                          asset.lifecycle == AssetLifecycle.rejected)
                         FilledButton.icon(
                           onPressed: state.busy
                               ? null
@@ -438,10 +545,11 @@ class AssetDetailScreen extends StatelessWidget {
                           icon: const Icon(Icons.edit_note),
                           label: const Text('Pripremi novu prijavu'),
                         ),
-                      if ([
-                        AssetLifecycle.published,
-                        AssetLifecycle.pendingReview,
-                      ].contains(asset.lifecycle))
+                      if (allowActions &&
+                          [
+                            AssetLifecycle.published,
+                            AssetLifecycle.pendingReview,
+                          ].contains(asset.lifecycle))
                         OutlinedButton.icon(
                           onPressed: state.busy
                               ? null
@@ -453,13 +561,14 @@ class AssetDetailScreen extends StatelessWidget {
                                 : 'Povuci javnu prijavu',
                           ),
                         ),
-                      OutlinedButton.icon(
-                        onPressed: state.busy
-                            ? null
-                            : () => _delete(context, asset),
-                        icon: const Icon(Icons.delete_outline),
-                        label: const Text('Obriši'),
-                      ),
+                      if (allowActions)
+                        OutlinedButton.icon(
+                          onPressed: state.busy
+                              ? null
+                              : () => _delete(context, asset),
+                          icon: const Icon(Icons.delete_outline),
+                          label: const Text('Obriši'),
+                        ),
                     ],
                   ),
                   if (state.busy)
@@ -516,18 +625,24 @@ class AssetDetailScreen extends StatelessWidget {
                             runSpacing: 16,
                             children: [
                               _detail('KATEGORIJA', asset.category),
-                              _detail('REVIZIJA', '${asset.revision}'),
                               _detail(
-                                'PROJEKAT',
-                                asset.projectId ?? 'Nedodeljen',
+                                waiting ? 'LOKALNA REVIZIJA' : 'REVIZIJA',
+                                '${asset.revision}',
                               ),
+                              if (!editor)
+                                _detail(
+                                  'PROJEKAT',
+                                  asset.projectId ?? 'Nedodeljen',
+                                ),
                               _detail(
                                 'VIDLJIVOST',
                                 asset.lifecycle == AssetLifecycle.published
                                     ? 'Javno'
+                                    : asset.shared
+                                    ? 'Timski'
                                     : 'Privatno',
                               ),
-                              _detail('FORMAT', 'GLB'),
+                              _detail('FORMAT', asset.isImage ? 'PNG' : 'GLB'),
                             ],
                           ),
                           if (asset.rejectionReason != null) ...[
@@ -542,7 +657,7 @@ class AssetDetailScreen extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(height: 20),
-                  GenerationHistory(asset: asset),
+                  if (network && !editor) GenerationHistory(asset: asset),
                   if (asset.lifecycle == AssetLifecycle.queued ||
                       asset.lifecycle == AssetLifecycle.generating)
                     Card(
@@ -579,12 +694,13 @@ class AssetDetailScreen extends StatelessWidget {
     ],
   );
   Future<void> _edit(BuildContext context, Asset asset) async {
-    final title = TextEditingController(text: asset.title),
-        description = TextEditingController(text: asset.description),
-        tags = TextEditingController(text: asset.tags.join(', '));
-    final canEditTags = StudioConnection.maybeOf(
-      context,
-    )!.workflows.canModifyCollections;
+    var title = asset.title;
+    var description = asset.description;
+    var tags = asset.tags.join(', ');
+    final connection = StudioConnection.maybeOf(context)!;
+    final canEditTags =
+        connection.workflows.canModifyCollections &&
+        (!asset.shared || asset.ownerId.value == connection.user?['id']);
     final key = GlobalKey<FormState>();
     final result = await showDialog<bool>(
       context: context,
@@ -599,7 +715,8 @@ class AssetDetailScreen extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 TextFormField(
-                  controller: title,
+                  initialValue: title,
+                  onChanged: (value) => title = value,
                   decoration: const InputDecoration(labelText: 'Naziv'),
                   maxLength: titleMaxLength,
                   validator: (value) {
@@ -609,7 +726,8 @@ class AssetDetailScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: 16),
                 TextFormField(
-                  controller: description,
+                  initialValue: description,
+                  onChanged: (value) => description = value,
                   decoration: const InputDecoration(labelText: 'Opis'),
                   maxLines: 3,
                   maxLength: 2000,
@@ -617,14 +735,16 @@ class AssetDetailScreen extends StatelessWidget {
                 const SizedBox(height: 16),
                 TextFormField(
                   key: const Key('edit-tags'),
-                  controller: tags,
+                  initialValue: tags,
+                  onChanged: (value) => tags = value,
                   enabled: canEditTags,
                   validator: validateTagsField,
                   decoration: InputDecoration(
                     labelText: 'Oznake',
+                    helperMaxLines: 2,
                     helperText: canEditTags
                         ? 'Odvoji oznake zarezom.'
-                        : 'Oznake zahtevaju mrežu i sinhronizovan model.',
+                        : 'Oznake uređuje vlasnik nakon sinhronizacije.',
                   ),
                 ),
               ],
@@ -651,17 +771,14 @@ class AssetDetailScreen extends StatelessWidget {
       context.read<AssetBloc>().add(
         UpdateAsset(
           asset.copyWith(
-            title: title.text,
-            description: description.text,
-            tags: parseTags(tags.text),
+            title: title,
+            description: description,
+            tags: canEditTags ? parseTags(tags) : asset.tags,
           ),
           asset.revision,
         ),
       );
     }
-    title.dispose();
-    description.dispose();
-    tags.dispose();
   }
 
   Future<void> _publish(BuildContext context, Asset asset) async {
@@ -815,16 +932,17 @@ class _DownloadButton extends StatefulWidget {
 
 class _DownloadButtonState extends State<_DownloadButton> {
   bool busy = false;
+  String get format => widget.asset.isImage ? 'PNG' : 'GLB';
   Future<void> download() async {
     final workflows = StudioConnection.maybeOf(context)!.workflows;
     setState(() => busy = true);
     try {
       final bytes = await workflows.download(widget.asset);
       final name =
-          '${widget.asset.title.replaceAll(RegExp(r'[^a-zA-Z0-9\u0400-\u04ff\u0100-\u017f_-]'), '_')}.glb';
+          '${widget.asset.title.replaceAll(RegExp(r'[^a-zA-Z0-9\u0400-\u04ff\u0100-\u017f_-]'), '_')}.${format.toLowerCase()}';
       final file = XFile.fromData(
         bytes,
-        mimeType: 'model/gltf-binary',
+        mimeType: widget.asset.outputMime ?? 'model/gltf-binary',
         name: name,
       );
       if (kIsWeb) {
@@ -834,13 +952,13 @@ class _DownloadButtonState extends State<_DownloadButton> {
           ShareParams(
             files: [file],
             fileNameOverrides: [name],
-            title: 'Sačuvaj 3D model',
+            title: widget.asset.isImage ? 'Sačuvaj sliku' : 'Sačuvaj 3D model',
           ),
         );
       }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('GLB preuzet · ${bytes.length} bajtova.')),
+          SnackBar(content: Text('$format preuzet · ${bytes.length} bajtova.')),
         );
       }
     } on DomainException catch (e) {
@@ -872,6 +990,6 @@ class _DownloadButtonState extends State<_DownloadButton> {
             child: CircularProgressIndicator(strokeWidth: 2),
           )
         : const Icon(Icons.download),
-    label: Text(busy ? 'Preuzimanje…' : 'Preuzmi GLB'),
+    label: Text(busy ? 'Preuzimanje…' : 'Preuzmi $format'),
   );
 }

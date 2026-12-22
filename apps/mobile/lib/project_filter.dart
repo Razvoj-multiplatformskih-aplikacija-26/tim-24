@@ -25,7 +25,9 @@ class _ProjectFilterState extends State<ProjectFilter> {
     final workflows = StudioConnection.maybeOf(context)!.workflows;
     if (!identical(workflows, _workflows)) {
       _workflows = workflows;
-      projects = load();
+      projects = StudioConnection.maybeOf(context)?.offline == null
+          ? load()
+          : null;
     }
   }
 

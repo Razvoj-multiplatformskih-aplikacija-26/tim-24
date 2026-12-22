@@ -23,17 +23,24 @@ class _LiveStudioState extends State<LiveStudio> {
         : WidgetsBinding.instance.platformDispatcher.defaultRouteName,
   );
   final client = HedrionApiClient(
-    const String.fromEnvironment(
-      'HEDRION_API_URL',
-      defaultValue: 'http://localhost:8080',
-    ),
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+        ? const String.fromEnvironment(
+            'HEDRION_API_URL',
+            defaultValue: 'http://10.0.2.2:8080',
+          )
+        : const String.fromEnvironment(
+            'HEDRION_API_URL',
+            defaultValue: 'http://localhost:8080',
+          ),
     sessionStorage: kIsWeb
         ? null
         : const SecureSessionStorage(key: 'hedrion-session'),
   );
   AssetRepository? repository;
   OfflineAssetRepository? offline;
-  SqliteOfflinePersistence? persistence;
+  OfflinePersistence? persistence;
+  bool get nativeLibrary =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   bool restoring = true, busy = false, register = false;
   String? error;
   final email = TextEditingController(),
@@ -48,9 +55,13 @@ class _LiveStudioState extends State<LiveStudio> {
 
   Future<void> restore() async {
     try {
-      if (await client.restoreSession()) await configure();
+      if (await client.restoreSession(verifyNative: !nativeLibrary)) {
+        await configure();
+      } else if (nativeLibrary) {
+        await purgeInactive();
+      }
     } on DomainException catch (e) {
-      error = errorMessage(e.error);
+      error ??= errorMessage(e.error);
     } catch (_) {
       error = 'Sačuvana sesija nije dostupna. Prijavite se ponovo.';
     }
@@ -59,11 +70,20 @@ class _LiveStudioState extends State<LiveStudio> {
     }
   }
 
+  Future<void> purgeInactive() async {
+    final db = openOfflinePersistence('');
+    try {
+      await db.purgeSession();
+    } finally {
+      await db.close();
+    }
+  }
+
   Future<void> configure() async {
     final remote = ApiAssetRepository(client);
-    if (!kIsWeb) {
+    if (nativeLibrary) {
       final owner = UserId(client.user!['id'] as String);
-      persistence = SqliteOfflinePersistence(owner.value);
+      persistence = openOfflinePersistence(owner.value);
       offline = OfflineAssetRepository(remote, persistence!, ownerId: owner);
       await offline!.initialize();
       repository = offline;
@@ -100,29 +120,79 @@ class _LiveStudioState extends State<LiveStudio> {
   }
 
   Future<void> logout() async {
+    if (busy) return;
+    setState(() {
+      busy = true;
+      repository = null;
+      restoring = true;
+    });
+    var localOnly = false, storageFailure = false;
     try {
-      await client.logout();
+      await Future.wait([
+        if (offline != null) offline!.close(logout: true),
+        client.logout(),
+      ]);
+    } on DomainException {
+      localOnly = true;
     } catch (_) {
-      // The shared client clears local credentials even when the network fails.
+      storageFailure = true;
+    } finally {
+      await endSession(localOnly: localOnly, storageFailure: storageFailure);
     }
-    await endSession();
   }
 
-  Future<void> sessionExpired() =>
-      endSession(reason: const DomainError(ErrorCode.sessionExpired));
+  Future<void> sessionExpired() => endSession(expired: true);
 
-  Future<void> endSession({DomainError? reason}) async {
+  Future<void> endSession({
+    bool expired = false,
+    bool localOnly = false,
+    bool storageFailure = false,
+  }) async {
     final oldPersistence = persistence;
+    final oldOffline = offline;
     persistence = null;
     offline = null;
     password.clear();
+    email.clear();
+    name.clear();
     if (mounted) {
       setState(() {
         repository = null;
-        error = reason == null ? null : errorMessage(reason);
+        restoring = true;
+        busy = true;
       });
     }
-    await oldPersistence?.close();
+    try {
+      if (expired) {
+        if (oldOffline != null) {
+          await oldOffline.close(logout: true);
+        } else if (nativeLibrary) {
+          await purgeInactive();
+        }
+      }
+    } catch (_) {
+      storageFailure = true;
+    }
+    try {
+      await oldPersistence?.close();
+    } catch (_) {
+      storageFailure = true;
+    } finally {
+      if (mounted) {
+        setState(() {
+          busy = false;
+          restoring = false;
+          register = false;
+          error = storageFailure
+              ? 'Lokalni podaci možda nisu potpuno obrisani. Ponovo pokrenite aplikaciju pre sledeće prijave.'
+              : expired
+              ? 'Sesija je istekla. Prijavite se ponovo. Neposlate izmene čekaju isti nalog.'
+              : localOnly
+              ? 'Odjava na uređaju je završena. Server nije dostupan. Neposlate izmene čekaju isti nalog.'
+              : null;
+        });
+      }
+    }
   }
 
   @override
@@ -131,6 +201,7 @@ class _LiveStudioState extends State<LiveStudio> {
     email.dispose();
     password.dispose();
     name.dispose();
+    offline?.close();
     persistence?.close();
     super.dispose();
   }

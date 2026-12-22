@@ -68,7 +68,7 @@ class ProfileScreen extends StatelessWidget {
                     const SizedBox(height: 16),
                     if (connection?.onLogout != null)
                       OutlinedButton.icon(
-                        onPressed: connection!.onLogout,
+                        onPressed: () => connection!.confirmLogout(context),
                         icon: const Icon(Icons.logout),
                         label: const Text('Odjavi se'),
                       ),

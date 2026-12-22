@@ -67,20 +67,20 @@ SPAR3D koristi L4; Hunyuan3D 2.1 i Qwen-Image 2.1 Turbo koriste L40S; TRELLIS.2 
 Iz `apps/mobile`:
 
 ```sh
-flutter build apk --debug --dart-define=HEDRION_MODE=api --dart-define=HEDRION_API_URL=http://10.0.2.2:8080
-flutter build web --release --dart-define=HEDRION_MODE=api --dart-define=HEDRION_API_URL=http://localhost:8080
+flutter build apk --debug --dart-define=HEDRION_API_URL=http://10.0.2.2:8080
+flutter build web --release --dart-define=HEDRION_API_URL=http://localhost:8080
 # Za javni Android release koristiti svoj HTTPS API i podešen release potpis:
-flutter build appbundle --release --dart-define=HEDRION_MODE=api --dart-define=HEDRION_API_URL=https://api.example.com
+flutter build appbundle --release --dart-define=HEDRION_API_URL=https://api.example.com
 ```
 
 Iz `apps/backoffice`:
 
 ```sh
-flutter build windows --release --dart-define=HEDRION_MODE=api --dart-define=HEDRION_API_URL=http://localhost:8080
-flutter build web --release --dart-define=HEDRION_MODE=api --dart-define=HEDRION_API_URL=http://localhost:8080
+flutter build windows --release --dart-define=HEDRION_API_URL=http://localhost:8080
+flutter build web --release --dart-define=HEDRION_API_URL=http://localhost:8080
 ```
 
-Bez `HEDRION_MODE=api` gradi se KT1 memorijski demo. Android NDK je `28.2.13676358` za provereni Flutter 3.47.7. Lokalni HTTP izuzeci koriste se u debug konfiguraciji; javni release koristi HTTPS. Debug potpis i razvojne lozinke nisu produkciona isporuka.
+Oba klijenta koriste server. Bez dodatnih opcija Android emulator koristi `http://10.0.2.2:8080`, a veb i Windows `http://localhost:8080`. Android NDK je `28.2.13676358` za provereni Flutter 3.47.7. Lokalni HTTP izuzeci koriste se u debug konfiguraciji; javni release koristi HTTPS. Debug potpis i razvojne lozinke nisu produkciona isporuka.
 
 ## Trajni podaci i obim provere
 

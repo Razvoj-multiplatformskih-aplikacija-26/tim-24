@@ -207,20 +207,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     }
   }
 
-  Future<void> _submitCreation() async {
+  Future<void> _submitCreation({bool draftOnly = false}) async {
     if (saving) return;
     final setup = _setup();
-    final queueText = setup.flow == GenerationFlow.textTo3d;
-    if (_workflows?.supportsSamples == false &&
-        setup.flow == GenerationFlow.textToImage) {
-      setState(
-        () => error =
-            'Za tekstualni 3D unos izaberi Text to 3D. Referentnu sliku priprema Qwen.',
-      );
-      return;
-    }
+    final queueText = setup.flow != GenerationFlow.imageTo3d;
     if (!_hasRequiredReference(setup) ||
-        (queueText && !_hasRequiredPrompt(setup))) {
+        (!draftOnly && queueText && !_hasRequiredPrompt(setup))) {
       return;
     }
     final suggestedTitle = setup.prompt.isEmpty
@@ -296,13 +288,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         _pendingDraft = asset;
         _uploadedReference = setup.imageBytes;
       }
-      if (queueText || workflows.queuesImageOnSubmit) {
+      if (!draftOnly && (queueText || workflows.queuesImageOnSubmit)) {
         final key =
             '${asset.id.value}-${asset.revision}-${setup.flow.route}-${setup.modelId}-${setup.seed}';
+
+        ///zove generisanje
         await workflows.generate(
           asset,
           idempotencyKey: key,
-          inputType: queueText ? 'text_to_3d' : 'image_to_3d',
+          inputType: switch (setup.flow) {
+            GenerationFlow.textTo3d => 'text_to_3d',
+            GenerationFlow.textToImage => 'text_to_image',
+            GenerationFlow.imageTo3d => 'image_to_3d',
+          },
           sourcePrompt: queueText ? setup.prompt : null,
           modelProvider: setup.modelId,
           seed: setup.seed,
@@ -534,7 +532,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                   trailing: Tooltip(
                     message: _workflows?.supportsSamples != false
                         ? 'Lokalni demo ne pokreće AI modele.'
-                        : 'Generisanje se izvršava na udaljenom GPU-u.',
+                        : 'Generisanje obrađuje server.',
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 6,
@@ -545,7 +543,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                         borderRadius: BorderRadius.circular(4),
                       ),
                       child: Text(
-                        _workflows?.supportsSamples != false ? 'DEMO' : 'MODAL',
+                        _workflows?.supportsSamples != false ? 'DEMO' : 'API',
                         style: const TextStyle(
                           color: accent,
                           fontSize: 8,
@@ -693,9 +691,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                   ),
                 ),
               if (flow == GenerationFlow.textTo3d ||
-                  (_workflows?.supportsSamples == false &&
-                      flow == GenerationFlow.imageTo3d)) ...[
-                _textGenerationAction(),
+                  _workflows?.supportsSamples == false) ...[
+                _generationAction(),
+                if (flow == GenerationFlow.textTo3d &&
+                    _workflows?.supportsSamples == false)
+                  OutlinedButton.icon(
+                    onPressed:
+                        previewing || saving || _workflows?.online != true
+                        ? null
+                        : () => _submitCreation(draftOnly: true),
+                    icon: const Icon(Icons.bookmark_add_outlined, size: 19),
+                    label: const Text('Sačuvaj nacrt'),
+                  ),
                 const SizedBox(height: 4),
               ],
               if (_workflows?.supportsSamples != false &&
@@ -710,12 +717,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                 ),
                 const SizedBox(height: 4),
               ],
-              if (_workflows?.supportsSamples == false &&
-                  flow == GenerationFlow.textToImage)
-                const Text(
-                  'Izaberi Text to 3D: Qwen priprema referentnu sliku, a izabrani model pravi 3D rezultat.',
-                  style: TextStyle(color: muted, fontSize: 12),
-                ),
               if (_workflows?.supportsSamples != false)
                 TextButton.icon(
                   onPressed: previewing || saving ? null : _showDemoPreview,
@@ -724,11 +725,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                     previewing ? 'Učitavanje uzorka…' : 'Prikaži demo uzorak',
                   ),
                 ),
-              const Text(
-                'Unapred pripremljen uzorak za probu prikaza.',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 10, color: muted),
-              ),
+              if (_workflows?.supportsSamples != false)
+                const Text(
+                  'Unapred pripremljen uzorak za probu prikaza.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 10, color: muted),
+                ),
             ],
           ),
         ),
@@ -736,7 +738,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     ),
   );
 
-  Widget _textGenerationAction() {
+  Widget _generationAction() {
     Widget requestButton({required bool demo}) => SizedBox(
       width: double.infinity,
       child: FilledButton.icon(
@@ -749,6 +751,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
               ? 'Slanje zahteva…'
               : demo
               ? 'Zatraži demo generisanje'
+              : flow == GenerationFlow.textToImage
+              ? 'Generiši sliku'
               : 'Generiši 3D model',
         ),
       ),
@@ -767,9 +771,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             child: const Text('Proveri dostupnost ponovo'),
           );
         }
-        final capability = flow == GenerationFlow.imageTo3d
-            ? 'imageTo3d'
-            : 'textTo3d';
+        final capability = switch (flow) {
+          GenerationFlow.textTo3d => 'textTo3d',
+          GenerationFlow.textToImage => 'textToImage',
+          GenerationFlow.imageTo3d => 'imageTo3d',
+        };
         if (snapshot.data?[capability] != true) {
           return const Text(
             'Generisanje trenutno nije dostupno. Pokušaj ponovo kasnije.',
@@ -911,6 +917,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     ],
   );
 
+  bool get _samples => _workflows?.supportsSamples != false;
+
   Widget _viewport({bool showAssetsButton = false}) => Container(
     clipBehavior: Clip.antiAlias,
     decoration: BoxDecoration(
@@ -926,44 +934,54 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           padding: const EdgeInsets.symmetric(horizontal: 10),
           child: Row(
             children: [
-              _tool(
-                Icons.desktop_windows_outlined,
-                'Reset view',
-                () => setState(() => resetKey++),
-              ),
-              const SizedBox(
-                height: 18,
-                child: VerticalDivider(color: studioLine),
-              ),
-              _tool(
-                Icons.blur_circular_outlined,
-                'Studio material',
-                () => setState(() => material = ViewportMaterial.studio),
-                active: material == ViewportMaterial.studio,
-              ),
-              _tool(
-                Icons.circle_outlined,
-                'Clay material',
-                () => setState(() => material = ViewportMaterial.clay),
-                active: material == ViewportMaterial.clay,
-              ),
-              _tool(
-                Icons.language_rounded,
-                'Wireframe',
-                () => setState(() => material = ViewportMaterial.wireframe),
-                active: material == ViewportMaterial.wireframe,
-              ),
-              _tool(
-                Icons.grid_4x4_outlined,
-                'Toggle grid',
-                () => setState(() => grid = !grid),
-                active: grid,
-              ),
+              if (!_samples)
+                Flexible(
+                  child: Text(
+                    activeAsset?.title ?? 'Pregled modela',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              if (_samples) ...[
+                _tool(
+                  Icons.desktop_windows_outlined,
+                  'Reset view',
+                  () => setState(() => resetKey++),
+                ),
+                const SizedBox(
+                  height: 18,
+                  child: VerticalDivider(color: studioLine),
+                ),
+                _tool(
+                  Icons.blur_circular_outlined,
+                  'Studio material',
+                  () => setState(() => material = ViewportMaterial.studio),
+                  active: material == ViewportMaterial.studio,
+                ),
+                _tool(
+                  Icons.circle_outlined,
+                  'Clay material',
+                  () => setState(() => material = ViewportMaterial.clay),
+                  active: material == ViewportMaterial.clay,
+                ),
+                _tool(
+                  Icons.language_rounded,
+                  'Wireframe',
+                  () => setState(() => material = ViewportMaterial.wireframe),
+                  active: material == ViewportMaterial.wireframe,
+                ),
+                _tool(
+                  Icons.grid_4x4_outlined,
+                  'Toggle grid',
+                  () => setState(() => grid = !grid),
+                  active: grid,
+                ),
+              ],
               const Spacer(),
               if (showAssetsButton)
                 _tool(
                   Icons.collections_outlined,
-                  'Modeli i demo uzorci',
+                  _samples ? 'Modeli i demo uzorci' : 'Moja biblioteka',
                   () => showModalBottomSheet<void>(
                     context: context,
                     isScrollControlled: true,
@@ -976,30 +994,31 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                     ),
                   ),
                 ),
-              _tool(
-                Icons.fullscreen,
-                'Fullscreen preview',
-                () => showDialog<void>(
-                  context: context,
-                  builder: (context) => Dialog.fullscreen(
-                    backgroundColor: const Color(0xff191b18),
-                    child: Stack(
-                      children: [
-                        Positioned.fill(child: _scene()),
-                        Positioned(
-                          top: 18,
-                          right: 18,
-                          child: IconButton(
-                            tooltip: 'Zatvori pregled',
-                            onPressed: () => Navigator.pop(context),
-                            icon: const Icon(Icons.close),
+              if (_samples || activeAsset != null)
+                _tool(
+                  Icons.fullscreen,
+                  'Fullscreen preview',
+                  () => showDialog<void>(
+                    context: context,
+                    builder: (context) => Dialog.fullscreen(
+                      backgroundColor: const Color(0xff191b18),
+                      child: Stack(
+                        children: [
+                          Positioned.fill(child: _scene()),
+                          Positioned(
+                            top: 18,
+                            right: 18,
+                            child: IconButton(
+                              tooltip: 'Zatvori pregled',
+                              onPressed: () => Navigator.pop(context),
+                              icon: const Icon(Icons.close),
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
             ],
           ),
         ),
@@ -1018,78 +1037,76 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                   child: _scene(),
                 ),
               ),
-              Positioned(
-                left: 16,
-                top: 16,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 13,
-                    vertical: 11,
-                  ),
-                  decoration: BoxDecoration(
-                    color: const Color(0xd910120f),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        activeAsset != null
-                            ? 'Asset preview'
-                            : 'Topology        Polygon',
-                        style: const TextStyle(fontSize: 10, color: muted),
-                      ),
-                      const SizedBox(height: 7),
-                      Text(
-                        activeAsset != null
-                            ? lifecycleLabel(activeAsset!.lifecycle)
-                            : 'Faces             ${SampleScene(selected).faces.length}',
-                        style: const TextStyle(
-                          fontSize: 10,
-                          color: Color(0xffd7dbd0),
+              if (_samples) ...[
+                Positioned(
+                  left: 16,
+                  top: 16,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 13,
+                      vertical: 11,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xd910120f),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          activeAsset != null
+                              ? 'Asset preview'
+                              : 'Topology        Polygon',
+                          style: const TextStyle(fontSize: 10, color: muted),
                         ),
-                      ),
-                      const SizedBox(height: 7),
-                      Text(
-                        activeAsset == null
-                            ? (_workflows?.supportsSamples != false
-                                  ? 'DEMO UZORAK'
-                                  : 'NOVI MODEL')
-                            : 'SAVED ASSET',
-                        style: const TextStyle(
-                          fontSize: 8,
-                          letterSpacing: 1.4,
-                          color: accent,
+                        const SizedBox(height: 7),
+                        Text(
+                          activeAsset != null
+                              ? lifecycleLabel(activeAsset!.lifecycle)
+                              : 'Faces             ${SampleScene(selected).faces.length}',
+                          style: const TextStyle(
+                            fontSize: 10,
+                            color: Color(0xffd7dbd0),
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              Positioned(
-                right: 16,
-                top: 18,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 5,
-                  ),
-                  decoration: BoxDecoration(
-                    border: Border.all(color: const Color(0xff48543a)),
-                    borderRadius: BorderRadius.circular(5),
-                  ),
-                  child: Text(
-                    flow == GenerationFlow.textToImage
-                        ? 'IMAGE CONCEPT'
-                        : 'PERSPECTIVE',
-                    style: const TextStyle(
-                      fontSize: 8,
-                      color: muted,
-                      letterSpacing: 1,
+                        const SizedBox(height: 7),
+                        Text(
+                          activeAsset == null ? 'DEMO UZORAK' : 'SAVED ASSET',
+                          style: const TextStyle(
+                            fontSize: 8,
+                            letterSpacing: 1.4,
+                            color: accent,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
-              ),
+                Positioned(
+                  right: 16,
+                  top: 18,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      border: Border.all(color: const Color(0xff48543a)),
+                      borderRadius: BorderRadius.circular(5),
+                    ),
+                    child: Text(
+                      flow == GenerationFlow.textToImage
+                          ? 'IMAGE CONCEPT'
+                          : 'PERSPECTIVE',
+                      style: const TextStyle(
+                        fontSize: 8,
+                        color: muted,
+                        letterSpacing: 1,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
               if (previewing)
                 const Positioned.fill(
                   child: ColoredBox(
@@ -1099,93 +1116,101 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                     ),
                   ),
                 ),
-              Positioned(
-                left: 12,
-                right: 12,
-                bottom: 15,
-                child: Center(
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xee2a2d25),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: const Color(0xff42483b)),
-                    ),
-                    child: Wrap(
-                      spacing: 3,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      alignment: WrapAlignment.center,
-                      children: [
-                        TextButton.icon(
-                          onPressed: () => setState(
-                            () => material = material == ViewportMaterial.clay
-                                ? ViewportMaterial.studio
-                                : ViewportMaterial.clay,
-                          ),
-                          style: TextButton.styleFrom(foregroundColor: accent),
-                          icon: const Icon(Icons.texture, size: 17),
-                          label: const Text(
-                            'Material',
-                            style: TextStyle(fontSize: 11),
-                          ),
-                        ),
-                        _tool(
-                          Icons.restart_alt,
-                          'Reset view',
-                          () => setState(() => resetKey++),
-                        ),
-                        if (activeAsset != null)
-                          FilledButton(
-                            onPressed: () =>
-                                context.go('/assets/${activeAsset!.id.value}'),
-                            child: const Text('Detalji'),
-                          ),
-                      ],
+              if (_samples || activeAsset != null)
+                Positioned(
+                  left: 12,
+                  right: 12,
+                  bottom: 15,
+                  child: Center(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xee2a2d25),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xff42483b)),
+                      ),
+                      child: Wrap(
+                        spacing: 3,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        alignment: WrapAlignment.center,
+                        children: [
+                          if (_samples) ...[
+                            TextButton.icon(
+                              onPressed: () => setState(
+                                () =>
+                                    material = material == ViewportMaterial.clay
+                                    ? ViewportMaterial.studio
+                                    : ViewportMaterial.clay,
+                              ),
+                              style: TextButton.styleFrom(
+                                foregroundColor: accent,
+                              ),
+                              icon: const Icon(Icons.texture, size: 17),
+                              label: const Text(
+                                'Material',
+                                style: TextStyle(fontSize: 11),
+                              ),
+                            ),
+                            _tool(
+                              Icons.restart_alt,
+                              'Reset view',
+                              () => setState(() => resetKey++),
+                            ),
+                          ],
+                          if (activeAsset != null)
+                            FilledButton(
+                              onPressed: () => context.go(
+                                '/assets/${activeAsset!.id.value}',
+                              ),
+                              child: const Text('Detalji'),
+                            ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
             ],
           ),
         ),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
-          color: const Color(0xff151713),
-          child: Row(
-            children: [
-              const Icon(Icons.touch_app_outlined, size: 13, color: muted),
-              const SizedBox(width: 7),
-              Expanded(
-                child: Text(
-                  activeAsset != null
-                      ? 'Otvori detalje modela'
-                      : flow == GenerationFlow.textToImage
-                      ? '2D concept · Local sample'
-                      : 'Drag to orbit · Scroll to zoom',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 10, color: muted),
+        if (_samples)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+            color: const Color(0xff151713),
+            child: Row(
+              children: [
+                const Icon(Icons.touch_app_outlined, size: 13, color: muted),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    activeAsset != null
+                        ? 'Otvori detalje modela'
+                        : flow == GenerationFlow.textToImage
+                        ? '2D concept · Local sample'
+                        : 'Drag to orbit · Scroll to zoom',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 10, color: muted),
+                  ),
                 ),
-              ),
-              TextButton(
-                onPressed: activePreview == null
-                    ? null
-                    : () => _reuse(activePreview!),
-                style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                  minimumSize: const Size(0, 30),
+                TextButton(
+                  onPressed: activePreview == null
+                      ? null
+                      : () => _reuse(activePreview!),
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    minimumSize: const Size(0, 30),
+                  ),
+                  child: const Text(
+                    '↖ Reuse prompt',
+                    style: TextStyle(fontSize: 10),
+                  ),
                 ),
-                child: const Text(
-                  '↖ Reuse prompt',
-                  style: TextStyle(fontSize: 10),
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
       ],
     ),
   );
@@ -1288,24 +1313,30 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         controller: search,
         onChanged: (_) => setState(() {}),
         style: const TextStyle(fontSize: 11),
-        decoration: const InputDecoration(
-          hintText: 'Pretraži modele i uzorke',
-          prefixIcon: Icon(Icons.search, size: 18),
-          contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 11),
+        decoration: InputDecoration(
+          hintText: _samples
+              ? 'Pretraži modele i uzorke'
+              : 'Pretraži biblioteku',
+          prefixIcon: const Icon(Icons.search, size: 18),
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 10,
+            vertical: 11,
+          ),
         ),
       ),
       const SizedBox(height: 12),
-      _segments(
-        ['Session', 'My Assets'],
-        mine ? 1 : 0,
-        (i) => setState(() => mine = i == 1),
-      ),
+      if (_samples)
+        _segments(
+          ['Session', 'My Assets'],
+          mine ? 1 : 0,
+          (i) => setState(() => mine = i == 1),
+        ),
       const SizedBox(height: 16),
       Expanded(
         child: BlocBuilder<AssetBloc, AssetState>(
           builder: (context, state) {
             final q = search.text.toLowerCase();
-            if (mine) {
+            if (!_samples || mine) {
               if (state.status == AssetLoadStatus.loading &&
                   state.assets.isEmpty) {
                 return const Center(child: CircularProgressIndicator());

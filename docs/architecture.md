@@ -2,9 +2,9 @@
 
 `packages/domain` je čist Dart: nepromenljivi modeli, tipizirani identifikatori, validator naziva i podataka, prelazi stanja i globalne kvote. `packages/blocs` deli jedan pravi `AssetBloc` sa događajima, Equatable stanjima i serijalizovanim komandama. Widgeti prikazuju stanje i šalju događaje.
 
-`apps/mobile` je ista Flutter aplikacija za Android i kreatorski veb. `apps/backoffice` je zaseban Flutter klijent za Windows i veb. KT1 adapteri su zasebne memorijske instance; nemaju zajednički server i promene se gube zatvaranjem aplikacije. U API režimu oba kreatorska klijenta koriste isti nalog, podatke i serverske poslove.
+`apps/mobile` je ista Flutter aplikacija za Android i kreatorski veb. `apps/backoffice` je zaseban Flutter klijent za Windows i veb. Memorijski adapteri iz KT1 služe testovima. U aplikaciji oba kreatorska klijenta koriste isti nalog, podatke i serverske poslove.
 
-`packages/hedrion_api_client` implementira verzionisani transport i repozitorijumski port. Android offline adapter trajno čuva vlasnikove podatke i outbox kroz SQLite. Offline izmena čuva originalnu reviziju i stabilan identifikator operacije; pri konfliktu je potreban izričit izbor serverske ili lokalne izmene. Generisanje uvek zahteva mrežu.
+`packages/hedrion_api_client` implementira verzionisani transport i repozitorijumski port. Android adapter preko Drifta čuva podatke dostupne prijavljenom korisniku, red izmena i obaveštenja. Tok iz SQLite baze napaja AssetBloc. Kod sukoba važi prva prihvaćena izmena, a poruka o odbijanju ostaje do potvrde. [KT3](kt3.md) opisuje pravila. Generisanje uvek zahteva mrežu.
 
 `packages/hedrion_contract` opisuje zahteve, odgovore, stranice i greške bez uvoza domena, Flutter-a ili `dart:io`. `packages/hedrion_mapping` je jedno mesto za prevod DTO objekata i domena u oba smera. Podaci pravila putuju uz kod greške, a klijent pravi poruku iz primljenih granica. Ekrani koriste `StudioWorkflows` i `ModerationWorkflows`, dok se memorijski ili HTTP adapter bira pri sastavljanju aplikacije.
 

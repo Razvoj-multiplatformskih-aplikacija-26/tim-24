@@ -47,7 +47,7 @@ void main() {
           storagePath: objects.path, seedAssetPath: seedPath);
       await db.transaction((tx) async {
         expect((await tx.one('SELECT count(*) AS n FROM users'))!['n'], 5);
-        expect((await tx.one('SELECT count(*) AS n FROM assets'))!['n'], 16);
+        expect((await tx.one('SELECT count(*) AS n FROM assets'))!['n'], 17);
         expect(
             (await tx.one('SELECT count(*) AS n FROM stored_files'))!['n'], 16);
         expect(

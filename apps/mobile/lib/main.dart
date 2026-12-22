@@ -18,17 +18,8 @@ import 'studio_workflows.dart';
 import 'studio_workflow_adapters.dart';
 
 void main() {
-  //Priprema veze izmedju flutter koda i platforme(android)
   WidgetsFlutterBinding.ensureInitialized();
-
-  //runApp je Flutter funkcija kojoj dajemo pocetni widget aplikacija
-  //Widget je kao react komponenta.
-  runApp(
-    //Provera da li je hedrion_mode env demo ili api, demo je bez backend za prvu Kt
-    const String.fromEnvironment('HEDRION_MODE', defaultValue: 'demo') == 'api'
-        ? const LiveStudio()
-        : const HedrionStudio(), //Demo
-  );
+  runApp(const LiveStudio());
 }
 
 class HedrionStudio extends StatefulWidget {
@@ -54,43 +45,25 @@ class HedrionStudio extends StatefulWidget {
 
 class _HedrionStudioState extends State<HedrionStudio> {
   Timer? timer;
-  bool syncing = false;
+  AppLifecycleListener? lifecycle;
+  StreamSubscription<void>? syncChanges;
+  int syncVersion = 0;
   @override
   void initState() {
     super.initState();
-    if (widget.api != null) {
-      timer = Timer.periodic(const Duration(seconds: 8), (_) => synchronize());
-    }
-  }
-
-  Future<void> synchronize() async {
-    if (syncing || bloc.state.busy) {
-      return;
-    }
-    syncing = true;
-    try {
-      await widget.api!.me();
-      final offline = widget.offline;
-      if (offline != null) {
-        offline.online = true;
-        await offline.sync();
-      }
-      bloc.add(const LoadAssets());
-    } on DomainException catch (e) {
-      if (e.error.code == ErrorCode.unauthenticated ||
-          e.error.code == ErrorCode.sessionExpired) {
-        return;
-      } else if (e.error.code == ErrorCode.unavailable &&
-          widget.offline?.online == true) {
-        widget.offline!.online = false;
-        if (!bloc.isClosed) {
+    final offline = widget.offline;
+    if (offline != null) {
+      syncChanges = offline.changes.listen((_) {
+        if (mounted) setState(() => syncVersion++);
+      });
+      offline.start();
+      lifecycle = AppLifecycleListener(onResume: offline.refresh);
+    } else if (widget.api != null) {
+      timer = Timer.periodic(const Duration(seconds: 8), (_) {
+        if (!bloc.state.busy && bloc.state.status != AssetLoadStatus.loading) {
           bloc.add(const LoadAssets());
         }
-      }
-    } catch (_) {
-      /* Durable outbox remains for the next retry. */
-    } finally {
-      syncing = false;
+      });
     }
   }
 
@@ -103,13 +76,6 @@ class _HedrionStudioState extends State<HedrionStudio> {
         client: widget.api,
         offline: widget.offline,
       );
-  // Ako repository nije prosledjen napravi novi memoryAssetRepository(),
-  // u nasem demo slucaju zove bira se memoryassetrepo
-  // zove se reset()
-
-  //On se tkaodje dole u build prosledjuej , pravi objekat nase klase AssetBloc sa nasim repositoryjem
-
-  //Uloga AssetBloc da cita podatke preko repositoryja
   late final AssetBloc bloc = AssetBloc(repository)..add(const LoadAssets());
 
   //Ruter za rute za frontend
@@ -165,6 +131,8 @@ class _HedrionStudioState extends State<HedrionStudio> {
   @override
   void dispose() {
     timer?.cancel();
+    lifecycle?.dispose();
+    syncChanges?.cancel();
     router.dispose();
     bloc.close();
     super.dispose();
@@ -174,6 +142,7 @@ class _HedrionStudioState extends State<HedrionStudio> {
   @override
   Widget build(BuildContext context) => StudioConnection(
     workflows: workflows,
+    syncVersion: syncVersion,
     client: widget.api, // veza ka apiu
     offline:
         widget.offline, // repozitorijum za rad i sinhrnizaciju kad ema mreze

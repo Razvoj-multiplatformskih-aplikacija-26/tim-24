@@ -214,7 +214,8 @@ def check_reference(image_base64: str) -> dict:
 
 
 @app.function(image=image, gpu="L40S", volumes={"/models": weights}, min_containers=0,
-              max_containers=1, scaledown_window=60, timeout=1200, cpu=8, memory=65536)
+              max_containers=1, single_use_containers=True, timeout=1200, cpu=8,
+              memory=65536)
 def generate(payload: dict) -> dict:
     started = time.monotonic()
     from PIL import Image, ImageDraw

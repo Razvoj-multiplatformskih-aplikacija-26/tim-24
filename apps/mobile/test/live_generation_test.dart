@@ -83,6 +83,60 @@ void main() {
     api.close();
   });
 
+  testWidgets('Text to Image submits a Qwen PNG job in API mode', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(420, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    Map<String, dynamic>? submitted;
+    final api = HedrionApiClient(
+      'http://localhost:8080',
+      client: MockClient((request) async {
+        if (request.url.path.endsWith('/capabilities')) {
+          return http.Response('{"demo":false,"textToImage":true}', 200);
+        }
+        if (request.method == 'POST' &&
+            request.url.path.endsWith('/generations')) {
+          submitted = jsonDecode(request.body) as Map<String, dynamic>;
+          return http.Response(
+            '{"job":{"id":"png-job","status":"queued"}}',
+            202,
+          );
+        }
+        if (request.url.path.endsWith('/generations')) {
+          return http.Response('{"jobs":[]}', 200);
+        }
+        return http.Response('{}', 200);
+      }),
+    );
+    await tester.pumpWidget(
+      HedrionStudio(
+        repository: MemoryAssetRepository(latency: Duration.zero),
+        api: api,
+        initialLocation: '/workspace?flow=text-to-image',
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('generation-prompt')),
+      'A brass owl on a mountain',
+    );
+    await tester.tap(find.text('Generiši sliku'));
+    await tester.pumpAndSettle();
+    expect(submitted, containsPair('inputType', 'text_to_image'));
+    expect(submitted, containsPair('modelProvider', 'qwen_image_21_turbo'));
+    expect(
+      submitted,
+      containsPair('sourcePrompt', 'A brass owl on a mountain'),
+    );
+    expect(submitted, containsPair('seed', 42));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    api.close();
+  });
+
   testWidgets('unavailable model shows explanation and cannot submit', (
     tester,
   ) async {

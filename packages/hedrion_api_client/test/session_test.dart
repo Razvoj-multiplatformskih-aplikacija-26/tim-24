@@ -80,6 +80,7 @@ void main() {
       final first = HedrionApiClient(
         'http://localhost',
         client: transport,
+        browserSession: false,
         sessionStorage: storage,
       );
       await first.login('creator@example.test', 'password-is-never-stored');
@@ -90,6 +91,7 @@ void main() {
       final restarted = HedrionApiClient(
         'http://localhost',
         client: transport,
+        browserSession: false,
         sessionStorage: storage,
       );
       expect(await restarted.restoreSession(), isTrue);
@@ -108,6 +110,7 @@ void main() {
       final api =
           HedrionApiClient(
               'http://localhost',
+              browserSession: false,
               sessionStorage: storage,
               client: MockClient(
                 (request) async => reply({
@@ -135,6 +138,7 @@ void main() {
       final storage = MemorySessionStorage()..value = saved();
       final api = HedrionApiClient(
         'http://localhost',
+        browserSession: false,
         sessionStorage: storage,
         client: MockClient((_) async => throw http.ClientException('offline')),
       );
@@ -159,6 +163,7 @@ void main() {
       final api =
           HedrionApiClient(
               'http://localhost',
+              browserSession: false,
               sessionStorage: storage,
               clock: () => deadline,
               client: MockClient((_) async {
@@ -185,6 +190,7 @@ void main() {
           HedrionApiClient(
               'http://localhost',
               browserScope: 'backoffice',
+              browserSession: false,
               sessionStorage: storage,
               client: MockClient((request) async {
                 calls++;
@@ -207,6 +213,26 @@ void main() {
     },
   );
 
+  test('logout forgets the native session before the server replies', () async {
+    final storage = MemorySessionStorage()..value = saved();
+    final response = Completer<http.Response>();
+    final api = HedrionApiClient(
+      'http://localhost',
+      browserSession: false,
+      sessionStorage: storage,
+      client: MockClient((_) => response.future),
+    );
+    await api.restoreSession(verifyNative: false);
+    final logout = api.logout();
+    await Future<void>.delayed(Duration.zero);
+    expect(storage.value, isNull);
+    expect(api.token, isNull);
+    expect(api.user, isNull);
+    response.complete(reply({'loggedOut': true}));
+    await logout;
+    api.close();
+  });
+
   test(
     'failed network logout still clears the native secure-storage port',
     () async {
@@ -214,6 +240,7 @@ void main() {
       final api =
           HedrionApiClient(
               'http://localhost',
+              browserSession: false,
               sessionStorage: storage,
               client: MockClient(
                 (_) async => throw http.ClientException('offline'),
@@ -280,6 +307,7 @@ void main() {
       final api =
           HedrionApiClient(
               'http://localhost',
+              browserSession: false,
               sessionStorage: storage,
               client: MockClient(
                 (_) async => reply({

@@ -40,7 +40,7 @@ Za živi prikaz može se na zasebnoj svežoj demo bazi privremeno smanjiti domai
 
 Jaspr pokrenuti po README-u. Pre odobrenja model nije u javnoj biblioteci; posle odobrenja anonimno otvoriti detalj, kategoriju, sitemap i HTML izvor. Privatna izmena naziva ne menja već odobreni snimak. Javne slike i download koriste isti metereni API.
 
-Android offline tok koristi SQLite keš/outbox. Na već učitanom sopstvenom modelu isključiti mrežu, izmeniti naziv/opis/favorit i ponovo pokrenuti aplikaciju. Izmena ostaje. Vraćanje mreže sinhronizuje je; ako drugi klijent izmeni istu reviziju, prikazuje se konflikt koji korisnik rešava izričito.
+Android offline tok koristi SQLite keš/outbox. Na već učitanom sopstvenom modelu isključiti mrežu, izmeniti naziv/opis/favorit i ponovo pokrenuti aplikaciju. Izmena ostaje. Vraćanje mreže sinhronizuje je; ako drugi klijent prvi sačuva drugačiju izmenu, telefon preuzima prihvaćenu verziju i trajno prikazuje razlog odbijanja. Pogledati [KT3](kt3.md).
 
 Za test AVD `Hedrion_Test`, uz `adb` i `flutter` na PATH-u:
 
@@ -48,11 +48,11 @@ Za test AVD `Hedrion_Test`, uz `adb` i `flutter` na PATH-u:
 ./tool/test-offline-device.ps1 -DeviceId emulator-5554 -ApiUrl http://10.0.2.2:8080 -HostApiUrl http://127.0.0.1:8080 -WithConflict
 ```
 
-Skripta kreira zaseban test nalog, izvršava tri procesa aplikacije i stvarno menja mrežu samo imenovanog test emulatora. `finally` vraća mrežu i posle greške. Koristi `--no-uninstall` da sačuva podatke između faza. Posle integracionog testa vratiti obični app entrypoint komandom:
+Skripta kreira zaseban test nalog i pokreće aplikaciju tri puta. ID nacrta čita nezavisno sa servera i na telefonu proverava isti ID pre i posle neuspelog osvežavanja. Menja mrežu samo imenovanog test emulatora. `finally` vraća mrežu i posle greške. Gradi i instalira jedan testni APK za arhitekturu izabranog emulatora. Između faza gasi proces i ponovo ga pokreće bez reinstaliranja, tako da uređaj zadržava bazu i bezbedno skladište. Posle integracionog testa vratiti obični app entrypoint komandom:
 
 ```sh
 cd apps/mobile
-flutter build apk --debug --dart-define=HEDRION_MODE=api --dart-define=HEDRION_API_URL=http://10.0.2.2:8080
+flutter build apk --debug --dart-define=HEDRION_API_URL=http://10.0.2.2:8080
 ```
 
 ## Stvarni Modal rezultati

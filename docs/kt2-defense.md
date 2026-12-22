@@ -52,7 +52,7 @@ Pre izmene izgraditi i sačuvati klijenta sa postojećom granicom 60; tokom prob
 Debug APK u API režimu izgraditi ovom komandom iz `apps/mobile`.
 
 ```powershell
-flutter build apk --debug --dart-define=HEDRION_MODE=api --dart-define=HEDRION_API_URL=http://10.0.2.2:8080
+flutter build apk --debug --dart-define=HEDRION_API_URL=http://10.0.2.2:8080
 ```
 
 Sačuvati `build/app/outputs/flutter-apk/app-debug.apk` pre izmene servera. Ako demo API koristi drugi port, ugraditi taj port pri izradi APK-a i zadržati ga pri oba pokretanja servera. Isti test može da se pokaže kroz **Projekti → Nova kolekcija**, jer naziv kolekcije koristi isto zajedničko pravilo kao naziv modela.

@@ -7,6 +7,7 @@ import 'package:hedrion_mapping/hedrion_mapping.dart';
 import 'package:http/http.dart' as http;
 import 'transport.dart' if (dart.library.js_interop) 'transport_web.dart';
 import 'session.dart';
+import 'local_library.dart';
 
 final class HedrionApiClient {
   HedrionApiClient(
@@ -31,15 +32,18 @@ final class HedrionApiClient {
   Map<String, dynamic>? user;
   DateTime? expiresAt, refreshExpiresAt;
   Timer? _expirationTimer;
+  int _generation = 0;
   bool _expirationNotified = false;
   Future<void> Function()? onSessionChanged;
   Future<void> Function()? onSessionExpired;
   Future<void>? _refreshing;
   bool get _canRefresh => refreshToken != null || useCookieRefresh;
   Future<void> _renewSession() => _refreshing ??= (() async {
+    final generation = _generation;
     try {
       await refresh();
     } on DomainException catch (e) {
+      if (generation != _generation) rethrow;
       if (e.error.code == ErrorCode.unauthenticated ||
           e.error.code == ErrorCode.sessionExpired) {
         await _clearSession(expired: true);
@@ -52,6 +56,12 @@ final class HedrionApiClient {
   Future<void> _clearSession({bool expired = false}) async {
     if (expired && _expirationNotified) return;
     if (expired) _expirationNotified = true;
+    _generation++;
+    await _forgetSession(expired: expired);
+  }
+
+  Future<void> _forgetSession({bool expired = false}) async {
+    _refreshing = null;
     _expirationTimer?.cancel();
     token = null;
     refreshToken = null;
@@ -87,7 +97,7 @@ final class HedrionApiClient {
 
   /// Restore credentials through the secure-storage port or a scoped HttpOnly
   /// browser cookie. Cached native identity also permits the offline workspace.
-  Future<bool> restoreSession() async {
+  Future<bool> restoreSession({bool verifyNative = true}) async {
     if (!useCookieRefresh) {
       final saved = await sessionStorage?.read();
       if (saved == null) return false;
@@ -102,6 +112,7 @@ final class HedrionApiClient {
         throw const DomainException(DomainError(ErrorCode.sessionExpired));
       }
       _scheduleExpiration();
+      if (!verifyNative) return true;
     }
     try {
       if (useCookieRefresh) {
@@ -139,16 +150,33 @@ final class HedrionApiClient {
     String? key,
     bool retrySession = true,
   }) async {
+    final generation = _generation;
     final request = http.Request(method, uri(path));
     request.headers['Content-Type'] = 'application/json';
     if (token != null) request.headers['Authorization'] = 'Bearer $token';
     if (revision != null) request.headers['If-Match'] = '$revision';
     if (key != null) request.headers['Idempotency-Key'] = key;
     if (body != null) request.body = jsonEncode(body);
+    // Password hashing can take longer on a busy local server. Keep polling
+    // and outbox requests on the shorter, independent eight-second deadline.
+    final timeout = switch (path) {
+      '/api/v1/auth/login' ||
+      '/api/v1/auth/register' => const Duration(seconds: 30),
+      _ => const Duration(seconds: 8),
+    };
     try {
-      final response = await http.Response.fromStream(
-        await _client.send(request).timeout(const Duration(seconds: 30)),
-      );
+      final response = await _client
+          .send(request)
+          .then(http.Response.fromStream)
+          .timeout(timeout);
+      if (generation != _generation) {
+        throw const DomainException(DomainError(ErrorCode.sessionExpired));
+      }
+      if (response.statusCode >= 500 ||
+          response.statusCode == 408 ||
+          (response.statusCode == 429 && path == '/api/v1/sync/operations')) {
+        throw const DomainException(DomainError(ErrorCode.unavailable));
+      }
       final decoded = response.body.isEmpty
           ? <String, dynamic>{}
           : jsonDecode(response.body) as Map<String, dynamic>;
@@ -157,6 +185,9 @@ final class HedrionApiClient {
           !path.startsWith('/api/v1/auth/') &&
           _canRefresh) {
         await _renewSession();
+        if (generation != _generation) {
+          throw const DomainException(DomainError(ErrorCode.sessionExpired));
+        }
         return await this.request(
           method,
           path,
@@ -260,20 +291,48 @@ final class HedrionApiClient {
   }
 
   Future<void> logout() async {
-    try {
-      await request(
-        'POST',
-        '/api/v1/auth/logout',
-        body: RefreshRequestDto(
-          refreshToken: useCookieRefresh ? null : refreshToken,
-          browserSession: useCookieRefresh,
-          browserSessionScope: browserScope,
-        ).toJson(),
-      );
-    } finally {
-      await _clearSession();
-    }
+    _generation++;
+    // Capture the old credentials in the request before clearing them locally.
+    // A process exit or network timeout must not restore a signed-out account.
+    final revoke = request(
+      'POST',
+      '/api/v1/auth/logout',
+      body: RefreshRequestDto(
+        refreshToken: useCookieRefresh ? null : refreshToken,
+        browserSession: useCookieRefresh,
+        browserSessionScope: browserScope,
+      ).toJson(),
+    );
+    await Future.wait<void>([_forgetSession(), revoke]);
   }
+
+  String _collaboratorsPath(AssetId id) =>
+      '/api/v1/assets/${Uri.encodeComponent(id.value)}/collaborators';
+
+  Future<List<CollaboratorDto>> collaborators(AssetId id) async =>
+      CollaboratorsDto.fromJson(
+        await request('GET', _collaboratorsPath(id)),
+      ).collaborators;
+
+  Future<List<CollaboratorDto>> addCollaborator(
+    AssetId id,
+    String input,
+  ) async {
+    final email = validateCollaboratorEmail(input).orThrow;
+    return CollaboratorsDto.fromJson(
+      await request('POST', _collaboratorsPath(id), body: {'email': email}),
+    ).collaborators;
+  }
+
+  Future<List<CollaboratorDto>> removeCollaborator(
+    AssetId id,
+    String editor,
+  ) async => CollaboratorsDto.fromJson(
+    await request(
+      'DELETE',
+      '${_collaboratorsPath(id)}/${Uri.encodeComponent(editor)}',
+    ),
+  ).collaborators;
 
   Future<Asset> uploadImage(
     AssetId id,
@@ -442,19 +501,13 @@ final class HedrionApiClient {
 DomainError _error(int status, Map<String, dynamic> json) =>
     errorFromDto(ApiErrorDto.fromJson(json), status: status);
 
-abstract interface class SyncAssetRepository {
-  Future<Asset> syncAsset(
-    Asset asset,
-    int baseRevision, {
-    required String operationId,
-  });
-}
-
 final class ApiAssetRepository
     implements AssetRepository, SyncAssetRepository, PublicationRepository {
   ApiAssetRepository(this.client, {this.moderator = false});
   final HedrionApiClient client;
   final bool moderator;
+  bool _isEditor(Asset asset) =>
+      asset.shared && asset.ownerId.value != client.user?['id'];
   final Map<String, String> _submissionIds = {};
   final Map<String, int> _submissionRevisions = {};
   Map<String, dynamic> moderationStats = const {};
@@ -489,44 +542,41 @@ final class ApiAssetRepository
   }
 
   @override
-  Future<Asset> syncAsset(
-    Asset asset,
-    int baseRevision, {
-    required String operationId,
-  }) async {
-    final request = SyncRequestDto([
-      SyncAssetOperationDto(
-        clientOperationId: operationId,
-        entityId: asset.id.value,
-        baseRevision: baseRevision,
-        payload: {
-          'title': asset.title,
-          'description': asset.description,
-          'favorite': asset.favorite,
-        },
-      ),
-    ]);
+  Future<SyncOutcome> sendEdit(PendingEdit edit) async {
+    final operation = SyncAssetOperationDto(
+      clientOperationId: edit.key,
+      entityId: edit.assetId,
+      baseRevision: edit.baseRevision,
+      payload: {
+        'title': edit.title,
+        'description': edit.description,
+        'favorite': edit.favorite,
+      },
+    );
     final response = SyncResponseDto.fromJson(
       await client.request(
         'POST',
         '/api/v1/sync/operations',
-        key: operationId,
-        body: request.toJson(),
+        key: edit.key,
+        body: SyncRequestDto([operation]).toJson(),
       ),
     );
     final result = response.results.singleOrNull;
     if (result == null ||
-        (result.clientOperationId != null &&
-            result.clientOperationId != operationId)) {
+        result.clientOperationId != edit.key ||
+        (result.asset != null && result.asset!.id != edit.assetId) ||
+        !const {'failed', 'conflict', 'applied'}.contains(result.status)) {
       throw const DomainException(DomainError(ErrorCode.unavailable));
     }
+    final current = result.asset == null ? null : assetFromDto(result.asset!);
     final error = result.error;
     if (error != null) {
-      throw DomainException(
+      return SyncOutcome.rejected(
         errorFromDto(error, status: result.status == 'conflict' ? 409 : 422),
+        current,
       );
     }
-    return assetFromDto(result.asset!);
+    return SyncOutcome.applied(current!);
   }
 
   @override
@@ -613,10 +663,10 @@ final class ApiAssetRepository
         title: asset.title.trim(),
         description: asset.description,
         favorite: asset.favorite,
-        category: asset.category,
-        projectId: asset.projectId,
-        hasProjectId: true,
-        tags: asset.tags,
+        category: _isEditor(asset) ? null : asset.category,
+        projectId: _isEditor(asset) ? null : asset.projectId,
+        hasProjectId: !_isEditor(asset),
+        tags: _isEditor(asset) ? null : asset.tags,
       ).toJson(),
     );
     return assetFromResponse(json);

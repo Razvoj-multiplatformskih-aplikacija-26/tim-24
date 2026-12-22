@@ -4,6 +4,14 @@ import 'package:hedrion_mapping/hedrion_mapping.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('reused keys are distinguished from stale model revisions', () {
+    final problem = errorFromDto(
+      ApiErrorDto.fromJson({'code': 'idempotencyConflict'}),
+      status: 409,
+    );
+    expect(problem.code, ErrorCode.idempotencyConflict);
+  });
+
   test(
     'job mapping keeps its domain identity and extensible Modal timings',
     () {

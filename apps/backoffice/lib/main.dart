@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:blocs/blocs.dart';
 import 'package:domain/domain.dart';
 import 'package:flutter/material.dart';
@@ -13,11 +14,7 @@ import 'studio_theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(
-    const String.fromEnvironment('HEDRION_MODE', defaultValue: 'demo') == 'api'
-        ? const LiveBackoffice()
-        : const HedrionBackoffice(),
-  );
+  runApp(const LiveBackoffice());
 }
 
 class HedrionBackoffice extends StatefulWidget {
@@ -46,8 +43,41 @@ class _HedrionBackofficeState extends State<HedrionBackoffice> {
       widget.workflows ??
       createModerationWorkflows(repository: repository, client: widget.api);
   late final AssetBloc bloc = AssetBloc(repository)..add(const LoadAssets());
+  Timer? _check;
+  bool _checking = false;
+  bool _disconnected = false;
+  @override
+  void initState() {
+    super.initState();
+    if (widget.api != null) {
+      _check = Timer.periodic(
+        const Duration(seconds: 8),
+        (_) => checkConnection(),
+      );
+    }
+  }
+
+  Future<void> checkConnection() async {
+    if (_checking) return;
+    _checking = true;
+    try {
+      await widget.api!.me();
+      if (mounted && _disconnected) {
+        setState(() => _disconnected = false);
+        bloc.add(const LoadAssets());
+      }
+    } on DomainException catch (error) {
+      if (mounted && error.error.code == ErrorCode.unavailable) {
+        setState(() => _disconnected = true);
+      }
+    } finally {
+      _checking = false;
+    }
+  }
+
   @override
   void dispose() {
+    _check?.cancel();
     bloc.close();
     super.dispose();
   }
@@ -64,7 +94,47 @@ class _HedrionBackofficeState extends State<HedrionBackoffice> {
           title: 'Hedrion • Moderacija',
           debugShowCheckedModeBanner: false,
           theme: studioTheme(),
-          home: const ModerationScreen(),
+          home: Stack(
+            children: [
+              AbsorbPointer(
+                absorbing: _disconnected,
+                child: const ModerationScreen(),
+              ),
+              if (_disconnected)
+                Positioned.fill(
+                  child: Material(
+                    color: Colors.black87,
+                    child: Center(
+                      child: Card(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(Icons.cloud_off_outlined, size: 32),
+                              const SizedBox(height: 12),
+                              const Text(
+                                'Nema veze sa serverom. Za moderaciju je potrebna mreža.',
+                                textAlign: TextAlign.center,
+                              ),
+                              const SizedBox(height: 12),
+                              FilledButton(
+                                onPressed: checkConnection,
+                                child: const Text('Pokušaj ponovo'),
+                              ),
+                              TextButton(
+                                onPressed: widget.onLogout,
+                                child: const Text('Odjavi se'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     ),

@@ -57,8 +57,8 @@ try {
     if (!$ApiOnly) {
         $studioPort = if ($env:STUDIO_PORT) { $env:STUDIO_PORT } else { '19082' }
         $backofficePort = if ($env:BACKOFFICE_PORT) { $env:BACKOFFICE_PORT } else { '19083' }
-        $running += Start-HedrionProcess 'studio' (Join-Path $projectRoot 'apps/mobile') "flutter run -d web-server --web-hostname 127.0.0.1 --web-port $studioPort --dart-define=HEDRION_MODE=api --dart-define=HEDRION_API_URL=$apiOrigin"
-        $running += Start-HedrionProcess 'backoffice' (Join-Path $projectRoot 'apps/backoffice') "flutter run -d web-server --web-hostname 127.0.0.1 --web-port $backofficePort --dart-define=HEDRION_MODE=api --dart-define=HEDRION_API_URL=$apiOrigin"
+        $running += Start-HedrionProcess 'studio' (Join-Path $projectRoot 'apps/mobile') "flutter run -d web-server --web-hostname 127.0.0.1 --web-port $studioPort --dart-define=HEDRION_API_URL=$apiOrigin"
+        $running += Start-HedrionProcess 'backoffice' (Join-Path $projectRoot 'apps/backoffice') "flutter run -d web-server --web-hostname 127.0.0.1 --web-port $backofficePort --dart-define=HEDRION_API_URL=$apiOrigin"
         Write-Output "Studio: http://127.0.0.1:$studioPort | Backoffice: http://127.0.0.1:$backofficePort"
     }
     $running | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $logDirectory 'processes.json')

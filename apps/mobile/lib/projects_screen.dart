@@ -133,11 +133,16 @@ class _ProjectsScreenState extends State<ProjectsScreen> {
   }
 
   Future<void> chooseAsset(String projectId) async {
+    final user = StudioConnection.maybeOf(context)?.user;
     final assets = context
         .read<AssetBloc>()
         .state
         .assets
-        .where((a) => a.projectId != projectId)
+        .where(
+          (a) =>
+              a.projectId != projectId &&
+              (!a.shared || a.ownerId.value == user?['id']),
+        )
         .toList();
     final choice = await showDialog<Asset>(
       context: context,

@@ -34,14 +34,20 @@ Future<void> migrateDatabase(Database db, File migration) =>
       await tx.query('''CREATE TABLE IF NOT EXISTS schema_migrations(
         version integer PRIMARY KEY,
         applied_at timestamptz NOT NULL DEFAULT now())''');
-      if (await tx
-              .one('SELECT version FROM schema_migrations WHERE version=1') !=
-          null) {
-        return;
-      }
-      // Migration 1 contains no procedural SQL or embedded semicolons.
-      for (final statement in (await migration.readAsString()).split(';')) {
-        if (statement.trim().isNotEmpty) await tx.query(statement);
+      final files = [
+        migration,
+        File.fromUri(migration.uri.resolve('002_asset_editors.sql'))
+      ];
+      for (var i = 0; i < files.length; i++) {
+        if (await tx.one(
+                'SELECT version FROM schema_migrations WHERE version=@version',
+                {'version': i + 1}) !=
+            null) {
+          continue;
+        }
+        for (final statement in (await files[i].readAsString()).split(';')) {
+          if (statement.trim().isNotEmpty) await tx.query(statement);
+        }
       }
     });
 
@@ -59,6 +65,7 @@ Future<void> seedDemoDatabase(Database db,
     if (await tx.one('SELECT name FROM bootstrap_seeds WHERE name=@name',
             {'name': seedName}) !=
         null) {
+      await _seedTeamDraft(tx);
       return;
     }
     final creatorPassword =
@@ -204,5 +211,34 @@ Future<void> seedDemoDatabase(Database db,
     }
     await tx.query(
         'INSERT INTO bootstrap_seeds(name) VALUES(@name)', {'name': seedName});
+    await _seedTeamDraft(tx);
   });
+}
+
+Future<void> _seedTeamDraft(Tx tx) async {
+  if (await tx
+          .one("SELECT name FROM bootstrap_seeds WHERE name='kt3_team_v1'") !=
+      null) {
+    return;
+  }
+  final now = DateTime.now().toUtc();
+  final draft = Asset(
+    id: const AssetId('collab-kt3-studio'),
+    ownerId: const UserId('kt2-demo-creator-1'),
+    title: 'Timski nacrt svetionika',
+    description: 'Zajednička priprema modela za obalsku scenu.',
+    lifecycle: AssetLifecycle.draft,
+    createdAt: now,
+    updatedAt: now,
+  );
+  await tx.query(
+      'INSERT INTO assets(id,owner_id,data) VALUES(@id,@owner,@data::jsonb)', {
+    'id': draft.id.value,
+    'owner': draft.ownerId.value,
+    'data': jsonEncode(draft.toJson())
+  });
+  await tx.query(
+      'INSERT INTO asset_editors(asset_id,user_id) VALUES(@id,@editor)',
+      {'id': draft.id.value, 'editor': 'kt2-demo-creator-2'});
+  await tx.query("INSERT INTO bootstrap_seeds(name) VALUES('kt3_team_v1')");
 }

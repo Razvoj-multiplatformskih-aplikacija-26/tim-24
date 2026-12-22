@@ -1,0 +1,21 @@
+name: hedrion_gpu
+description: Android OpenGL ES texture limits for the Hedrion model viewer.
+publish_to: none
+version: 1.0.0
+resolution: workspace
+environment:
+  sdk: '>=3.10.0 <4.0.0'
+  flutter: '>=3.38.0'
+dependencies:
+  domain: any
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: rs.hedrion.gpu
+        pluginClass: HedrionGpuPlugin

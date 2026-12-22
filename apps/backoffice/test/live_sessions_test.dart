@@ -28,6 +28,39 @@ void main() {
   http.Response reply(Object data, [int status = 200]) =>
       http.Response(jsonEncode(data), status);
 
+  testWidgets('browser moderation shows a disconnect and recovers on retry', (
+    tester,
+  ) async {
+    var offline = false;
+    var loads = 0;
+    final api = HedrionApiClient(
+      'http://localhost',
+      browserSession: true,
+      browserScope: 'backoffice',
+      client: MockClient((request) async {
+        if (offline) throw http.ClientException('unreachable');
+        if (request.url.path.endsWith('/me')) return reply(moderator);
+        loads++;
+        return reply({'assets': [], 'submissions': [], 'stats': {}});
+      }),
+    )..token = 'active';
+    await tester.pumpWidget(HedrionBackoffice(api: api));
+    await tester.pumpAndSettle();
+    final previous = loads;
+    offline = true;
+    await tester.pump(const Duration(seconds: 8));
+    await tester.pumpAndSettle();
+    final disconnected = find.textContaining('Za moderaciju je potrebna mreža');
+    expect(disconnected, findsOneWidget);
+    offline = false;
+    await tester.tap(find.text('Pokušaj ponovo'));
+    await tester.pumpAndSettle();
+    expect(disconnected, findsNothing);
+    expect(loads, greaterThan(previous));
+    await tester.pumpWidget(const SizedBox.shrink());
+    api.close();
+  });
+
   testWidgets(
     'desktop persisted login restores, expired refresh returns to login with explanation',
     (tester) async {

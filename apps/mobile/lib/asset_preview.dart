@@ -57,6 +57,7 @@ class _StudioPreviewState extends State<StudioPreview> {
   Future<GeneratedModelViewData>? model;
   String? outputId;
   bool showImage = false;
+  bool? wasOnline;
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -73,7 +74,9 @@ class _StudioPreviewState extends State<StudioPreview> {
     final workflows = StudioConnection.maybeOf(context)?.workflows;
     if (workflows != null &&
         workflows.supportsFiles &&
+        workflows.online &&
         widget.interactive &&
+        !widget.asset.isImage &&
         widget.asset.outputFileId != null) {
       if (outputId != widget.asset.outputFileId) {
         outputId = widget.asset.outputFileId;
@@ -94,7 +97,8 @@ class _StudioPreviewState extends State<StudioPreview> {
     // A large preview starts with GLB only. Fetch the PNG when the user selects
     // it; thumbnails never download a whole 3D model.
     if (model != null && !showImage) return;
-    if (fileId != widget.asset.previewFileId) {
+    if (fileId != widget.asset.previewFileId || wasOnline != workflows.online) {
+      wasOnline = workflows.online;
       fileId = widget.asset.previewFileId;
       preview = workflows.fetchPreview(widget.asset);
     }
@@ -201,6 +205,14 @@ class _StudioPreviewState extends State<StudioPreview> {
                           fit: BoxFit.contain,
                           errorBuilder: (_, error, stack) => const Center(
                             child: Text('Format pregleda nije podržan.'),
+                          ),
+                        );
+                      }
+                      if (snapshot.hasError && !workflows.online) {
+                        return const Center(
+                          child: Text(
+                            'Slika još nije sačuvana na uređaju.',
+                            style: TextStyle(color: muted, fontSize: 12),
                           ),
                         );
                       }

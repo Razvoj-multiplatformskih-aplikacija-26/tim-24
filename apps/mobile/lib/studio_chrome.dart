@@ -112,14 +112,18 @@ class StudioShell extends StatelessWidget {
                       children: [
                         Icon(
                           live
-                              ? Icons.cloud_done_outlined
+                              ? (workflows.online
+                                    ? Icons.cloud_done_outlined
+                                    : Icons.cloud_off_outlined)
                               : Icons.science_outlined,
                           size: 15,
                           color: accent,
                         ),
                         const SizedBox(width: 7),
                         Text(
-                          live ? 'Connected' : 'Demo studio',
+                          live
+                              ? (workflows.online ? 'Online' : 'Offline')
+                              : 'Demo studio',
                           style: const TextStyle(fontSize: 11, color: accent),
                         ),
                       ],
@@ -140,7 +144,7 @@ class StudioShell extends StatelessWidget {
                         builder: (context) => AlertDialog(
                           title: const Text('Your ideas. Another dimension.'),
                           content: const Text(
-                            'Izaberi Text to 3D, Image to 3D ili Text to Image.\n\nPrevuci model za rotaciju, skroluj za zum i dvaput klikni za početni pogled.\n\nDemo prikazuje lokalne primere. AI provider i Modal se povezuju u sledećoj fazi.',
+                            'Izaberi Text to 3D, Image to 3D ili Text to Image.\n\nPrevuci model za rotaciju, skroluj za zum i dvaput klikni za početni pogled.\n\nU detaljima svog modela izaberi Saradnici i dodaj kreatora preko imejl adrese. Deljene modele potraži u biblioteci pod „Podeljeno sa mnom“.',
                           ),
                           actions: [
                             TextButton(
@@ -363,7 +367,9 @@ class StudioShell extends StatelessWidget {
       !workflows.supportsSamples
       ? IconButton(
           tooltip: 'Odjavi se',
-          onPressed: StudioConnection.maybeOf(context)?.onLogout,
+          onPressed: StudioConnection.maybeOf(context)?.onLogout == null
+              ? null
+              : () => StudioConnection.maybeOf(context)!.confirmLogout(context),
           icon: const Icon(Icons.logout, size: 19),
         )
       : PopupMenuButton<String>(

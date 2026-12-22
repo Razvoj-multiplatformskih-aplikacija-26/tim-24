@@ -78,7 +78,10 @@ Future<void> requestAssetGeneration(BuildContext context, Asset asset) async {
         .whereType<Map>()
         .where((model) => model['available'] != false)
         .toList();
-    if (capabilities['demo'] != true && models.isEmpty) {
+    final textToImage = asset.isImage;
+    if (textToImage
+        ? capabilities['textToImage'] != true
+        : capabilities['demo'] != true && models.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Generisanje trenutno nije dostupno. Pokušaj kasnije.'),
@@ -86,15 +89,18 @@ Future<void> requestAssetGeneration(BuildContext context, Asset asset) async {
       );
       return;
     }
-    var provider =
-        previous?['modelProvider'] ??
-        previous?['provider'] ??
-        capabilities['defaultModel'] ??
-        'spar3d';
-    if (models.isNotEmpty && !models.any((model) => model['id'] == provider)) {
+    var provider = textToImage
+        ? capabilities['referenceImageProvider']
+        : previous?['modelProvider'] ??
+              previous?['provider'] ??
+              capabilities['defaultModel'] ??
+              'spar3d';
+    if (!textToImage &&
+        models.isNotEmpty &&
+        !models.any((model) => model['id'] == provider)) {
       provider = models.first['id'];
     }
-    var textInput = previous?['inputType'] == 'text_to_3d';
+    var textInput = textToImage || previous?['inputType'] == 'text_to_3d';
     final previousPrompt = previous?['sourcePrompt'];
     if (previousPrompt is String && previousPrompt.isNotEmpty) {
       prompt.text = previousPrompt;
@@ -104,14 +110,16 @@ Future<void> requestAssetGeneration(BuildContext context, Asset asset) async {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, setState) => AlertDialog(
-          title: const Text('Generisanje 3D modela'),
+          title: Text(
+            textToImage ? 'Generisanje slike' : 'Generisanje 3D modela',
+          ),
           scrollable: true,
           content: SizedBox(
             width: 440,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (models.isNotEmpty)
+                if (!textToImage && models.isNotEmpty)
                   DropdownButtonFormField<String>(
                     initialValue: provider as String,
                     isExpanded: true,
@@ -128,23 +136,24 @@ Future<void> requestAssetGeneration(BuildContext context, Asset asset) async {
                     onChanged: (value) => setState(() => provider = value!),
                   ),
                 const SizedBox(height: 16),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Generisanje iz teksta'),
-                  subtitle: const Text('Qwen priprema referentnu sliku.'),
-                  value: textInput,
-                  onChanged: capabilities['textTo3d'] == true
-                      ? (value) => setState(() => textInput = value)
-                      : null,
-                ),
+                if (!textToImage)
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Generisanje iz teksta'),
+                    subtitle: const Text('Qwen priprema referentnu sliku.'),
+                    value: textInput,
+                    onChanged: capabilities['textTo3d'] == true
+                        ? (value) => setState(() => textInput = value)
+                        : null,
+                  ),
                 if (textInput)
                   TextField(
                     controller: prompt,
                     minLines: 3,
                     maxLines: 5,
                     maxLength: 2000,
-                    decoration: const InputDecoration(
-                      labelText: 'Opis objekta',
+                    decoration: InputDecoration(
+                      labelText: textToImage ? 'Opis slike' : 'Opis objekta',
                     ),
                     onChanged: (_) => setState(() {}),
                   )
@@ -173,13 +182,22 @@ Future<void> requestAssetGeneration(BuildContext context, Asset asset) async {
       ),
     );
     if (accepted != true || !context.mounted) return;
+    final inputType = textToImage
+        ? 'text_to_image'
+        : textInput
+        ? 'text_to_3d'
+        : 'image_to_3d';
     await workflows.generate(
       asset,
       idempotencyKey:
-          '${asset.id.value}-${asset.revision}-$provider-${textInput ? 'text' : 'image'}-$seed',
-      inputType: textInput ? 'text_to_3d' : 'image_to_3d',
+          '${asset.id.value}-${asset.revision}-$provider-${textToImage
+              ? 'text-image'
+              : textInput
+              ? 'text'
+              : 'image'}-$seed',
+      inputType: inputType,
       sourcePrompt: textInput ? prompt.text.trim() : null,
-      modelProvider: capabilities['demo'] == true ? null : provider as String,
+      modelProvider: capabilities['demo'] == true ? null : provider as String?,
       seed: seed,
     );
     if (context.mounted) context.read<AssetBloc>().add(const LoadAssets());

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:bloc/bloc.dart';
 import 'package:domain/domain.dart';
 import 'package:equatable/equatable.dart';
@@ -10,6 +11,11 @@ sealed class AssetEvent extends Equatable {
 
 final class LoadAssets extends AssetEvent {
   const LoadAssets();
+}
+
+final class _LocalAssets extends AssetEvent {
+  const _LocalAssets(this.assets);
+  final List<Asset>? assets;
 }
 
 final class CreateAsset extends AssetEvent {
@@ -108,10 +114,46 @@ final class AssetBloc extends Bloc<AssetEvent, AssetState> {
       _handle,
       transformer: (events, mapper) => events.asyncExpand(mapper),
     );
+    final source = repository;
+    if (source is WatchedAssetRepository) {
+      _watch = source.watchAssets().listen(
+        (assets) => add(_LocalAssets(assets)),
+        onError: (Object _) => add(const _LocalAssets(null)),
+      );
+    }
   }
   final AssetRepository repository;
+  StreamSubscription<List<Asset>>? _watch;
+  @override
+  Future<void> close() async {
+    await _watch?.cancel();
+    await super.close();
+  }
+
   Future<void> _handle(AssetEvent event, Emitter<AssetState> emit) async {
     final previous = state.assets;
+    final local = repository;
+    if (event is _LocalAssets) {
+      final assets = event.assets;
+      emit(
+        AssetState(
+          status: assets == null
+              ? AssetLoadStatus.failure
+              : assets.isEmpty
+              ? AssetLoadStatus.empty
+              : AssetLoadStatus.ready,
+          assets: assets ?? previous,
+          error: assets == null
+              ? const DomainError(ErrorCode.localStorage)
+              : null,
+        ),
+      );
+      return;
+    }
+    if (local is WatchedAssetRepository && event is LoadAssets) {
+      unawaited(local.refresh());
+      return;
+    }
     emit(
       AssetState(
         status: event is LoadAssets ? AssetLoadStatus.loading : state.status,
@@ -121,6 +163,7 @@ final class AssetBloc extends Bloc<AssetEvent, AssetState> {
     );
     try {
       switch (event) {
+        case _LocalAssets():
         case LoadAssets():
           break;
         case CreateAsset(:final draft):
@@ -170,6 +213,11 @@ final class AssetBloc extends Bloc<AssetEvent, AssetState> {
             idempotencyKey: idempotencyKey,
           );
       }
+      if (local is WatchedAssetRepository) {
+        // The transaction's stream event is the only source of changed data.
+        emit(AssetState(status: state.status, assets: previous));
+        return;
+      }
       final assets = await repository.loadAssets();
       emit(
         AssetState(
@@ -188,7 +236,11 @@ final class AssetBloc extends Bloc<AssetEvent, AssetState> {
           e.error.code != ErrorCode.unauthenticated &&
           e.error.code != ErrorCode.sessionExpired) {
         try {
-          assets = await repository.loadAssets();
+          if (local is WatchedAssetRepository) {
+            unawaited(local.refresh());
+          } else {
+            assets = await repository.loadAssets();
+          }
         } catch (_) {
           // Preserve the rejection reason even when the follow-up fetch fails.
         }

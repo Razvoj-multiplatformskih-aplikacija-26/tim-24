@@ -1,94 +1,129 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
+import 'dart:typed_data';
 import 'package:domain/domain.dart';
-import 'package:hedrion_mapping/hedrion_mapping.dart';
-import 'client.dart';
-
-/// Implement with an atomic SQLite transaction on Android. Store is user-scoped.
-abstract interface class OfflinePersistence {
-  Future<Map<String, dynamic>?> read();
-  Future<void> write(Map<String, dynamic> snapshot);
-}
-
-final class SyncConflict {
-  const SyncConflict(this.local, this.server);
-  final Asset local;
-  final Asset server;
-}
+import 'local_library.dart';
 
 final class OfflineAssetRepository
-    implements AssetRepository, PublicationRepository {
+    implements WatchedAssetRepository, PublicationRepository {
   OfflineAssetRepository(
     this.remote,
     this.persistence, {
     required this.ownerId,
-  });
-  final AssetRepository remote;
+  }) {
+    if (ownerId.value != persistence.ownerId) {
+      throw ArgumentError('Wrong storage account');
+    }
+  }
+
+  final SyncAssetRepository remote;
   final OfflinePersistence persistence;
   final UserId ownerId;
-  bool online = true;
-  final Map<String, Asset> _cache = {};
-  final Map<String, Map<String, dynamic>> _outbox = {};
-  final Map<String, SyncConflict> _conflicts = {};
-  Future<void> _tail = Future.value();
-  int get pendingCount => _outbox.length;
-  List<SyncConflict> get conflicts => List.unmodifiable(_conflicts.values);
-  Future<T> _serial<T>(Future<T> Function() operation) {
-    final next = _tail.then((_) => operation());
-    _tail = next.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return next;
+  static const retryInterval = Duration(seconds: 8);
+  final _changes = StreamController<void>.broadcast();
+  final _random = Random.secure();
+  LocalLibrary _snapshot = LocalLibrary();
+  Future<void>? _refreshing;
+  Timer? _timer;
+  bool _closed = false;
+  bool? _connected;
+  DomainError? failure;
+  bool get online => _connected == true;
+  bool get checking => _connected == null;
+  bool get syncing => _refreshing != null;
+  int get pendingCount => _snapshot.pending.length;
+  List<PendingEdit> get pending => List.unmodifiable(_snapshot.pending);
+  List<RejectedEdit> get rejected => List.unmodifiable(_snapshot.rejected);
+  DateTime? get refreshedAt => _snapshot.refreshedAt;
+  Stream<void> get changes => _changes.stream;
+
+  void _notify() {
+    if (!_closed) _changes.add(null);
+  }
+
+  Future<T> _local<T>(Future<T> Function() operation) async {
+    try {
+      return await operation();
+    } on DomainException {
+      rethrow;
+    } catch (_) {
+      throw const DomainException(DomainError(ErrorCode.localStorage));
+    }
   }
 
   Future<void> initialize() async {
-    final snapshot = await persistence.read();
-    if (snapshot == null || snapshot['ownerId'] != ownerId.value) return;
-    for (final row in snapshot['assets'] as List<dynamic>? ?? []) {
-      final asset = assetFromJson(row as Map<String, dynamic>);
-      if (asset.ownerId == ownerId) _cache[asset.id.value] = asset;
-    }
-    for (final row in snapshot['outbox'] as List<dynamic>? ?? []) {
-      final op = Map<String, dynamic>.from(row as Map);
-      _outbox[op['entityId'] as String] = op;
-      if (op['server'] is Map) {
-        final id = op['entityId'] as String;
-        _conflicts[id] = SyncConflict(
-          _cache[id]!,
-          assetFromJson(Map<String, dynamic>.from(op['server'] as Map)),
-        );
-      }
-    }
+    _snapshot = await _local(persistence.read);
   }
 
-  Future<void> _persist() => persistence.write({
-    'version': 1,
-    'ownerId': ownerId.value,
-    'assets': _cache.values.map(assetToJson).toList(),
-    'outbox': _outbox.values.toList(),
+  void start() {
+    if (_closed || _timer != null) return;
+    _timer = Timer.periodic(retryInterval, (_) => unawaited(refresh()));
+    unawaited(refresh());
+  }
+
+  bool _visible(Asset asset) => asset.ownerId == ownerId || asset.shared;
+  List<Asset> _visibleAssets(LocalLibrary library) =>
+      List.unmodifiable(library.visible.values.where(_visible));
+
+  @override
+  Stream<List<Asset>> watchAssets() => persistence.watch().map((library) {
+    _snapshot = library;
+    _notify();
+    return _visibleAssets(library);
   });
 
   @override
-  Future<List<Asset>> loadAssets() => _serial(() async {
-    if (online) {
-      try {
-        final fresh = await remote.loadAssets();
-        final keep = _outbox.keys.toSet();
-        _cache.removeWhere((id, _) => !keep.contains(id));
-        for (final a in fresh.where((a) => a.ownerId == ownerId)) {
-          if (!keep.contains(a.id.value)) _cache[a.id.value] = a;
-        }
-        await _persist();
-      } on DomainException catch (e) {
-        if (e.error.code != ErrorCode.unavailable) rethrow;
-        online = false;
-      }
+  Future<List<Asset>> loadAssets() async =>
+      _visibleAssets(await _local(persistence.read));
+
+  // No database transaction remains open during a network request. The
+  // transaction always rereads the latest row, including edits made in flight.
+  Future<void> _write(void Function(LocalLibrary) action) async {
+    if (_closed) return;
+    await _local(() => persistence.transaction(action));
+    if (_closed) return;
+    _snapshot = await _local(persistence.read);
+    _notify();
+  }
+
+  Future<Uint8List> preview(
+    Asset asset,
+    Future<Uint8List> Function() fetch,
+  ) async {
+    final store = persistence;
+    final id = asset.previewFileId;
+    if (store is! PreviewPersistence || id == null || _closed) {
+      throw const DomainException(DomainError(ErrorCode.missingOutput));
     }
-    return List.unmodifiable(_cache.values);
+    final previews = store as PreviewPersistence;
+    final cached = await previews.readPreview(id);
+    if (cached != null) return cached;
+    _requireOnline();
+    final bytes = await fetch();
+    if (_closed) {
+      throw const DomainException(DomainError(ErrorCode.sessionExpired));
+    }
+    await previews.storePreview(id, bytes);
+    final saved = await previews.readPreview(id);
+    if (saved == null) {
+      throw const DomainException(DomainError(ErrorCode.missingOutput));
+    }
+    return saved;
+  }
+
+  Future<void> acknowledge(String key) => _write((library) {
+    library.rejected.removeWhere((notice) => notice.edit.key == key);
   });
+
+  String _newKey() =>
+      base64Url.encode(List.generate(24, (_) => _random.nextInt(256)));
+
   @override
-  Future<Asset> updateAsset(Asset asset, int baseRevision) => _serial(() async {
-    if (asset.ownerId != ownerId || !_cache.containsKey(asset.id.value)) {
-      throw const DomainException(DomainError(ErrorCode.forbidden));
+  Future<Asset> updateAsset(Asset asset, int baseRevision) async {
+    if (_closed) {
+      throw const DomainException(DomainError(ErrorCode.sessionExpired));
     }
-    final cached = _cache[asset.id.value]!;
     validateDraft(
       AssetDraft(
         title: asset.title,
@@ -97,113 +132,138 @@ final class OfflineAssetRepository
         tags: asset.tags,
       ),
     ).orThrow;
-    final onlineOnlyChanged =
-        asset.category != cached.category ||
-        asset.projectId != cached.projectId ||
-        jsonEncode(asset.tags) != jsonEncode(cached.tags);
-    // Only these three fields are queued offline; online metadata edits also
-    // preserve category, project and tags rather than silently dropping them.
-    final edited = cached.copyWith(
-      title: asset.title.trim(),
-      description: asset.description,
-      favorite: asset.favorite,
-    );
-    if (online && !_outbox.containsKey(asset.id.value)) {
-      try {
-        final saved = await remote.updateAsset(
-          edited.copyWith(
-            category: asset.category,
-            projectId: asset.projectId,
-            clearProject: asset.projectId == null,
-            tags: asset.tags,
-          ),
-          baseRevision,
-        );
-        _cache[saved.id.value] = saved;
-        await _persist();
-        return saved;
-      } on DomainException catch (e) {
-        if (e.error.code != ErrorCode.unavailable) rethrow;
-        online = false;
+    final id = asset.id.value;
+    final current = (await _local(persistence.read)).visible[id];
+    if (current == null ||
+        !_visible(current) ||
+        asset.ownerId != current.ownerId) {
+      throw const DomainException(DomainError(ErrorCode.forbidden));
+    }
+    if (asset.category != current.category ||
+        asset.projectId != current.projectId ||
+        jsonEncode(asset.tags) != jsonEncode(current.tags)) {
+      _requireOnline();
+      if (current.ownerId != ownerId || pending.any((e) => e.assetId == id)) {
+        throw const DomainException(DomainError(ErrorCode.forbidden));
       }
+      return _saveRemote(remote.updateAsset(asset, baseRevision));
     }
-    if (onlineOnlyChanged) {
-      throw const DomainException(DomainError(ErrorCode.unavailable));
-    }
-    _cache[asset.id.value] = edited;
-    _outbox.putIfAbsent(
-      asset.id.value,
-      () => {
-        'entityId': asset.id.value,
-        'baseRevision': cached.revision,
-        'clientOperationId':
-            '${ownerId.value}-${asset.id.value}-${DateTime.now().microsecondsSinceEpoch}',
-        'createdAt': DateTime.now().toUtc().toIso8601String(),
-      },
-    );
-    await _persist();
-    return edited;
-  });
 
-  Future<int> sync() => _serial(() async {
-    if (!online) return 0;
-    var applied = 0;
-    for (final id in _outbox.keys.toList()) {
-      if (_conflicts.containsKey(id)) continue;
-      try {
-        final updated = remote is SyncAssetRepository
-            ? await (remote as SyncAssetRepository).syncAsset(
-                _cache[id]!,
-                _outbox[id]!['baseRevision'] as int,
-                operationId: _outbox[id]!['clientOperationId'] as String,
-              )
-            : await remote.updateAsset(
-                _cache[id]!,
-                _outbox[id]!['baseRevision'] as int,
-              );
-        _cache[id] = updated;
-        _outbox.remove(id);
-        applied++;
-        await _persist();
-      } on DomainException catch (e) {
-        if (e.error.code == ErrorCode.revisionConflict) {
-          final server = (await remote.loadAssets())
-              .where((a) => a.id.value == id)
-              .firstOrNull;
-          if (server == null) rethrow;
-          _conflicts[id] = SyncConflict(_cache[id]!, server);
-          _outbox[id]!['server'] = assetToJson(server);
-          await _persist();
-        } else if (e.error.code == ErrorCode.unavailable) {
-          online = false;
-          break;
-        } else {
-          rethrow;
-        }
+    final edit = PendingEdit.fromAsset(_newKey(), asset, baseRevision);
+    await _write((library) {
+      final latest = library.visible[id];
+      if (latest == null || latest.revision != baseRevision) {
+        throw const DomainException(DomainError(ErrorCode.revisionConflict));
       }
-    }
-    return applied;
-  });
-  Future<void> resolveConflict(AssetId id, {required bool keepLocal}) =>
-      _serial(() async {
-        final conflict = _conflicts.remove(id.value);
-        if (conflict == null) return;
-        if (keepLocal) {
-          _outbox[id.value]!['baseRevision'] = conflict.server.revision;
-          _outbox[id.value]!.remove('server');
-          _cache[id.value] = conflict.server.copyWith(
-            title: conflict.local.title,
-            description: conflict.local.description,
-            favorite: conflict.local.favorite,
-          );
-        } else {
-          _cache[id.value] = conflict.server;
-          _outbox.remove(id.value);
+      if (latest.title == edit.title &&
+          latest.description == edit.description &&
+          latest.favorite == edit.favorite) {
+        return;
+      }
+      library.pending.add(edit);
+    });
+    if (online && _timer != null) unawaited(refresh());
+    return _snapshot.visible[id] ?? current;
+  }
+
+  @override
+  Future<void> refresh() {
+    if (_closed) return Future.value();
+    return _refreshing ??= _synchronize().whenComplete(() {
+      _refreshing = null;
+      _notify();
+    });
+  }
+
+  Future<void> _synchronize() async {
+    _notify();
+    try {
+      while (!_closed) {
+        final edit = (await _local(persistence.read)).pending.firstOrNull;
+        if (_closed || edit == null) break;
+        SyncOutcome outcome;
+        try {
+          outcome = await remote.sendEdit(edit);
+        } on DomainException catch (e) {
+          if (_pause(e.error)) rethrow;
+          outcome = SyncOutcome.rejected(e.error, null);
         }
-        await _persist();
+        if (_closed) return;
+        final error = outcome.rejection;
+        if (error != null && _pause(error)) throw DomainException(error);
+        final saved = outcome.current;
+        if (saved != null &&
+            (!_visible(saved) || saved.id.value != edit.assetId)) {
+          throw const DomainException(DomainError(ErrorCode.unavailable));
+        }
+        await _write((library) {
+          if (library.pending.firstOrNull?.key != edit.key) return;
+          if (saved != null) library.assets[edit.assetId] = saved;
+          if (error == null) {
+            library.pending.removeAt(0);
+          } else {
+            if (error.code == ErrorCode.notFound ||
+                error.code == ErrorCode.forbidden) {
+              library.assets.remove(edit.assetId);
+            }
+            // Later edits were based on a rejected optimistic revision. They
+            // must not overwrite the winner just because its revision fits.
+            for (final dependent in library.pending.where(
+              (e) => e.assetId == edit.assetId,
+            )) {
+              library.rejected.add(RejectedEdit(dependent, error));
+            }
+            library.pending.removeWhere((e) => e.assetId == edit.assetId);
+          }
+        });
+      }
+      if (_closed) return;
+      final fresh = await remote.loadAssets();
+      await _write((library) {
+        final pendingIds = library.pending.map((e) => e.assetId).toSet();
+        library.assets.removeWhere((id, _) => !pendingIds.contains(id));
+        for (final asset in fresh.where(_visible)) {
+          if (!pendingIds.contains(asset.id.value)) {
+            library.assets[asset.id.value] = asset;
+          }
+        }
+        library.refreshedAt = DateTime.now().toUtc();
       });
+      _connected = true;
+      failure = null;
+    } on DomainException catch (e) {
+      if (e.error.code != ErrorCode.localStorage) {
+        _connected = e.error.code != ErrorCode.unavailable;
+      }
+      failure = e.error;
+    } catch (_) {
+      _connected = false;
+      failure = const DomainError(ErrorCode.unavailable);
+    }
+  }
+
+  bool _pause(DomainError error) => const {
+    ErrorCode.unavailable,
+    ErrorCode.localStorage,
+    ErrorCode.sessionExpired,
+    ErrorCode.unauthenticated,
+  }.contains(error.code);
+
+  Future<void> close({bool logout = false}) async {
+    _closed = true;
+    _timer?.cancel();
+    await _changes.close();
+    if (logout) await persistence.purgeSession();
+  }
+
+  Future<Asset> _saveRemote(Future<Asset> request) async {
+    final asset = await request;
+    await _write((library) => library.assets[asset.id.value] = asset);
+    return asset;
+  }
+
   void _requireOnline() {
-    if (!online) {
+    if (_closed || !online) {
       throw const DomainException(DomainError(ErrorCode.unavailable));
     }
   }
@@ -221,20 +281,22 @@ final class OfflineAssetRepository
     if (remote is! PublicationRepository) {
       throw const DomainException(DomainError(ErrorCode.unsupportedInput));
     }
-    return (remote as PublicationRepository).submitPublication(
-      id,
-      baseRevision: baseRevision,
-      license: license,
-      allowDownload: allowDownload,
-      confirmRights: confirmRights,
-      idempotencyKey: idempotencyKey,
+    return _saveRemote(
+      (remote as PublicationRepository).submitPublication(
+        id,
+        baseRevision: baseRevision,
+        license: license,
+        allowDownload: allowDownload,
+        confirmRights: confirmRights,
+        idempotencyKey: idempotencyKey,
+      ),
     );
   }
 
   @override
   Future<Asset> createAsset(AssetDraft draft) async {
     _requireOnline();
-    return remote.createAsset(draft);
+    return _saveRemote(remote.createAsset(draft));
   }
 
   @override
@@ -246,12 +308,14 @@ final class OfflineAssetRepository
     String? idempotencyKey,
   }) async {
     _requireOnline();
-    return remote.transitionAsset(
-      id,
-      target,
-      baseRevision: baseRevision,
-      reason: reason,
-      idempotencyKey: idempotencyKey,
+    return _saveRemote(
+      remote.transitionAsset(
+        id,
+        target,
+        baseRevision: baseRevision,
+        reason: reason,
+        idempotencyKey: idempotencyKey,
+      ),
     );
   }
 
@@ -259,5 +323,6 @@ final class OfflineAssetRepository
   Future<void> deleteAsset(AssetId id, int baseRevision) async {
     _requireOnline();
     await remote.deleteAsset(id, baseRevision);
+    await _write((library) => library.assets.remove(id.value));
   }
 }

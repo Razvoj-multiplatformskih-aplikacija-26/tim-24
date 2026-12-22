@@ -47,6 +47,7 @@ class HedrionService {
   final String storagePath;
   final String generationProvider;
   final List<String> enabledGenerationModels;
+  static const qwenImageModel = 'qwen_image_21_turbo';
   static const generationModelLabels = {
     'spar3d': 'SPAR3D · Fast',
     'hunyuan3d_21': 'Hunyuan3D 2.1 · Standard',
@@ -63,10 +64,12 @@ class HedrionService {
         textTo3d: generationProvider == 'fake' ||
             (generationProvider == 'modal' &&
                 enabledGenerationModels.isNotEmpty),
+        textToImage:
+            generationProvider == 'modal' || generationProvider == 'fake',
         demo: generationProvider == 'fake',
         defaultModel: defaultGenerationModel,
         referenceImageProvider:
-            generationProvider == 'modal' ? 'qwen_image_21_turbo' : null,
+            generationProvider == 'modal' ? qwenImageModel : null,
         generationModels: [
           for (final entry in generationModelLabels.entries)
             GenerationModelDto(
@@ -81,22 +84,24 @@ class HedrionService {
   /// Validate before reserving quota or creating a paid remote job.
   Json validateGenerationOptions(Json input) {
     final inputType = text(input, 'inputType', fallback: 'image_to_3d');
-    if (!['image_to_3d', 'text_to_3d'].contains(inputType)) {
+    if (!['image_to_3d', 'text_to_3d', 'text_to_image'].contains(inputType)) {
       fail(422, 'unsupportedInput', 'Nepodržan tip unosa.');
     }
-    if (inputType == 'text_to_3d' &&
+    if (inputType != 'image_to_3d' &&
         !['fake', 'modal'].contains(generationProvider)) {
       fail(
           422, 'unsupportedInput', 'Izaberite referentnu sliku za ovaj model.');
     }
-    final model =
-        text(input, 'modelProvider', fallback: defaultGenerationModel);
-    if (generationProvider == 'modal' &&
-        (!generationModelLabels.containsKey(model) ||
-            !enabledGenerationModels.contains(model))) {
-      fail(422, 'modelUnavailable', 'Izabrani model trenutno nije dostupan.');
-    }
-    if (generationProvider != 'modal' && model != generationProvider) {
+    final textToImage = inputType == 'text_to_image';
+    final defaultModel = textToImage && generationProvider == 'modal'
+        ? qwenImageModel
+        : defaultGenerationModel;
+    final model = text(input, 'modelProvider', fallback: defaultModel);
+    final modelAvailable = generationProvider != 'modal' || textToImage
+        ? model == defaultModel
+        : generationModelLabels.containsKey(model) &&
+            enabledGenerationModels.contains(model);
+    if (!modelAvailable) {
       fail(422, 'modelUnavailable', 'Izabrani model trenutno nije dostupan.');
     }
     final seed = input['seed'] ?? 42;
@@ -107,9 +112,10 @@ class HedrionService {
     if (prompt != null && (prompt is! String || prompt.length > 2000)) {
       fail(422, 'invalidPrompt', 'Opis može imati najviše 2000 znakova.');
     }
-    if (inputType == 'text_to_3d' &&
+    if (inputType != 'image_to_3d' &&
         (prompt == null || (prompt as String).trim().length < 3)) {
-      fail(422, 'promptRequired', 'Unesite opis modela.');
+      fail(422, 'promptRequired',
+          textToImage ? 'Unesite opis slike.' : 'Unesite opis modela.');
     }
     return {'inputType': inputType, 'modelProvider': model, 'seed': seed};
   }
@@ -272,17 +278,108 @@ class HedrionService {
     return asset;
   }
 
+  Future<Asset> getOwnedAsset(Identity user, String id) =>
+      db.transaction((tx) => owned(tx, user, id));
+
+  Future<void> _requireCreatorOwner(Tx tx, Identity user, String id) async {
+    if (user.role != 'creator') {
+      fail(403, 'forbidden', 'Samo kreator može da upravlja saradnicima.');
+    }
+    await owned(tx, user, id);
+  }
+
+  Future<CollaboratorsDto> _editors(Tx tx, String id) async {
+    final rows = await tx.query('''
+      SELECT u.id, u.email, u.display_name
+      FROM asset_editors e JOIN users u ON u.id=e.user_id
+      WHERE e.asset_id=@id ORDER BY u.display_name,u.id
+    ''', {'id': id});
+    return CollaboratorsDto(rows.map((r) => CollaboratorDto(
+        id: r['id'] as String,
+        displayName: r['display_name'] as String,
+        email: r['email'] as String)));
+  }
+
+  Future<CollaboratorsDto> collaborators(Identity user, String id) =>
+      db.transaction((tx) async {
+        await _requireCreatorOwner(tx, user, id);
+        return _editors(tx, id);
+      });
+
+  Future<CollaboratorsDto> addCollaborator(
+          Identity user, String id, String input) =>
+      db.transaction((tx) async {
+        await _requireCreatorOwner(tx, user, id);
+        final address = validateCollaboratorEmail(input);
+        validated(address);
+        final row = await tx.one(
+            "SELECT id FROM users WHERE email=@email AND role='creator' AND disabled_at IS NULL",
+            {'email': address.orThrow});
+        if (row == null) {
+          fail(422, 'collaboratorUnavailable', 'Kreator nije pronađen.');
+        }
+        if (row['id'] == user.id) {
+          fail(422, 'cannotShareWithSelf', 'Već ste vlasnik modela.');
+        }
+        await tx.query(
+            'INSERT INTO asset_editors(asset_id,user_id) VALUES(@id,@editor) ON CONFLICT DO NOTHING',
+            {'id': id, 'editor': row['id']});
+        return _editors(tx, id);
+      });
+
+  Future<CollaboratorsDto> removeCollaborator(
+          Identity user, String id, String editor) =>
+      db.transaction((tx) async {
+        await _requireCreatorOwner(tx, user, id);
+        await tx.query(
+            'DELETE FROM asset_editors WHERE asset_id=@id AND user_id=@editor',
+            {'id': id, 'editor': editor});
+        return _editors(tx, id);
+      });
+
+  // Files, generation, publication and deletion still require owned().
+  static const _visibleAssets = '''
+    SELECT a.data, u.display_name AS owner_name, EXISTS (SELECT 1 FROM asset_editors e WHERE e.asset_id=a.id) AS shared
+    FROM assets a JOIN users u ON u.id=a.owner_id WHERE a.deleted_at IS NULL AND (a.owner_id=@owner OR EXISTS
+      (SELECT 1 FROM asset_editors e WHERE e.asset_id=a.id AND e.user_id=@owner))
+  ''';
+
+  Json _metadataView(Json row, Identity user) {
+    final json = jsonMap(row['data']);
+    if (row['shared'] == true) json['shared'] = true;
+    if (json['ownerId'] != user.id) {
+      json['ownerName'] = row['owner_name'];
+      for (final field in [
+        'projectId',
+        'outputFileId',
+        'previewFileId',
+        'rejectionReason'
+      ]) {
+        json[field] = null;
+      }
+    }
+    return json;
+  }
+
   Future<List<Json>> listAssets(Identity user,
           {String? cursor, int limit = 100}) =>
       db.transaction((tx) async {
         final rows = await tx.query(
-            'SELECT data FROM assets WHERE owner_id=@owner AND deleted_at IS NULL AND (@cursor::text IS NULL OR id>@cursor) ORDER BY id LIMIT @limit',
-            // The HTTP adapter requests one extra row to construct nextCursor.
+            '$_visibleAssets AND (@cursor::text IS NULL OR a.id>@cursor) ORDER BY a.id LIMIT @limit',
             {'owner': user.id, 'cursor': cursor, 'limit': limit.clamp(1, 101)});
-        return rows.map((row) => jsonMap(row['data'])).toList();
+        return rows.map((row) => _metadataView(row, user)).toList();
       });
-  Future<Json> getAsset(Identity user, String id) =>
-      db.transaction((tx) async => assetToJson(await owned(tx, user, id)));
+
+  Future<Json> _visibleAsset(Tx tx, Identity user, String id) async {
+    final row = await tx
+        .one('$_visibleAssets AND a.id=@id', {'owner': user.id, 'id': id});
+    if (row == null) fail(404, 'notFound', 'Model nije pronađen.');
+    return row;
+  }
+
+  Future<Json> getAsset(Identity user, String id) => db.transaction(
+      (tx) async => _metadataView(await _visibleAsset(tx, user, id), user));
+
   Future<void> saveAsset(Tx tx, Json asset) async {
     await tx.query(
         'UPDATE assets SET data=@data::jsonb,revision=@revision,updated_at=@updated WHERE id=@id',
@@ -362,6 +459,44 @@ class HedrionService {
         tags: (asset['tags'] as List).cast<String>())));
   }
 
+  static const _offlineFields = {'title', 'description', 'favorite'};
+
+  Future<Json> _applyMetadata(
+      Tx tx, Identity user, Json row, Json input) async {
+    final json = jsonMap(row['data']);
+    final metadataOnly = input.keys
+        .every((k) => k == 'baseRevision' || _offlineFields.contains(k));
+    if (json['ownerId'] != user.id && !metadataOnly) {
+      fail(403, 'forbidden',
+          'Saradnik može da menja naziv, opis i timski favorit.');
+    }
+    final before = Map<String, dynamic>.of(json);
+    _metadata(json, input);
+    final revision = before['revision'] as int;
+    // Two devices already agree. Do not bump the revision or timestamp.
+    // The web owner also sends the fields that editors cannot change.
+    if (input['baseRevision'] is int &&
+        (input['baseRevision'] as int) > 0 &&
+        (input['baseRevision'] as int) <= revision &&
+        _offlineFields.every((field) => before[field] == json[field]) &&
+        before['category'] == json['category'] &&
+        before['projectId'] == json['projectId'] &&
+        jsonEncode(before['tags']) == jsonEncode(json['tags'])) {
+      return _metadataView(row, user);
+    }
+    _revision(revision, input);
+    if (input['projectId'] != null &&
+        await tx.one('SELECT id FROM projects WHERE id=@id AND owner_id=@owner',
+                {'id': input['projectId'], 'owner': user.id}) ==
+            null) {
+      fail(422, 'invalidProject', 'Projekat nije pronađen.');
+    }
+    json['revision'] = revision + 1;
+    json['updatedAt'] = now.toIso8601String();
+    await saveAsset(tx, json);
+    return _metadataView({...row, 'data': json}, user);
+  }
+
   Future<Json> updateAsset(Identity user, String id, Json input,
           {String? key}) =>
       db.transaction((tx) async {
@@ -374,23 +509,43 @@ class HedrionService {
           final replay = await replayCommand(tx, user, 'update:$key', command);
           if (replay != null) return replay;
         }
-        final asset = await owned(tx, user, id);
-        _revision(asset.revision, input);
-        final json = assetToJson(asset);
-        _metadata(json, input);
-        if (input['projectId'] != null &&
-            await tx.one(
-                    'SELECT id FROM projects WHERE id=@id AND owner_id=@owner',
-                    {'id': input['projectId'], 'owner': user.id}) ==
-                null) {
-          fail(422, 'invalidProject', 'Projekat nije pronađen.');
-        }
-        json['revision'] = asset.revision + 1;
-        json['updatedAt'] = now.toIso8601String();
-        await saveAsset(tx, json);
+        final json = await _applyMetadata(
+            tx, user, await _visibleAsset(tx, user, id), input);
         if (key != null) await remember(tx, user, 'update:$key', command, json);
         return json;
       });
+
+  /// The server commits the outcome (including a final rejection) and its
+  /// effect together. A retry cannot observe a different revision.
+  Future<SyncResultDto> syncOperation(
+          Identity user, SyncAssetOperationDto op, String key, Json command) =>
+      db.transaction((tx) async {
+        final replay = await replayCommand(tx, user, 'sync:$key', command);
+        if (replay != null) return SyncResultDto.fromJson(replay);
+        Json? row;
+        SyncResultDto result;
+        try {
+          if (op.payload.isEmpty ||
+              !op.payload.keys.every(_offlineFields.contains) ||
+              (command['operation'] ?? 'updateAsset') != 'updateAsset') {
+            fail(422, 'invalidInput', 'Nedozvoljena izmena bez mreže.');
+          }
+          row = await _visibleAsset(tx, user, op.entityId);
+          final saved = await _applyMetadata(tx, user, row, op.toAssetPatch());
+          result = SyncResultDto.applied(
+              op.clientOperationId, AssetDto.fromJson(saved));
+        } on ApiFailure catch (e) {
+          if (e.status >= 500 || e.status == 408 || e.status == 429) rethrow;
+          result = SyncResultDto.rejected(op.clientOperationId,
+              e.status == 409 ? 'conflict' : 'failed', e.toDto(),
+              current: row == null
+                  ? null
+                  : AssetDto.fromJson(_metadataView(row, user)));
+        }
+        await remember(tx, user, 'sync:$key', command, result.toJson());
+        return result;
+      });
+
   void _revision(int revision, Json input) {
     if (input['baseRevision'] != revision) {
       fail(
@@ -450,16 +605,14 @@ class HedrionService {
         }
         final options = validateGenerationOptions(input);
         final inputType = options['inputType'];
-        final source = await tx.one(
-            "SELECT id FROM stored_files WHERE asset_id=@id AND kind='source' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
-            {'id': id});
+        final source = inputType == 'text_to_image'
+            ? null
+            : await tx.one(
+                "SELECT id FROM stored_files WHERE asset_id=@id AND kind='source' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+                {'id': id});
         if (inputType == 'image_to_3d' && source == null) {
           fail(
               422, 'sourceImageRequired', 'Najpre otpremite referentnu sliku.');
-        }
-        if (inputType == 'text_to_3d' &&
-            text(input, 'sourcePrompt', fallback: '').trim().length < 3) {
-          fail(422, 'promptRequired', 'Unesite opis modela.');
         }
         await _daily(tx);
         final admissions = await tx.query(
@@ -505,6 +658,7 @@ class HedrionService {
               'key': key
             });
         final json = assetToJson(asset)
+          ..['outputMime'] = inputType == 'text_to_image' ? 'image/png' : null
           ..['lifecycle'] = 'queued'
           ..['revision'] = asset.revision + 1
           ..['updatedAt'] = now.toIso8601String();
@@ -549,7 +703,7 @@ class HedrionService {
                   'Pristup izabranom modelu još nije podešen na serveru.',
                 'modelUnavailable' => 'Izabrani model trenutno nije dostupan.',
                 'invalidWorkerOutput' =>
-                  'Worker nije vratio ispravan GLB rezultat.',
+                  'Worker nije vratio ispravan rezultat.',
                 _ => 'Obrada nije uspela. Možete pokrenuti novi pokušaj.'
               })
       .toJson();
@@ -582,6 +736,10 @@ class HedrionService {
         _revision(asset.revision, input);
         validated(validateTransition(
             asset, AssetLifecycle.pendingReview, user.actor));
+        if (asset.isImage) {
+          fail(
+              422, 'invalidInput', 'Javna biblioteka podržava samo 3D modele.');
+        }
         final license = text(input, 'license', fallback: 'ccBy');
         if (!AssetLicense.values.any((value) => value.name == license)) {
           fail(

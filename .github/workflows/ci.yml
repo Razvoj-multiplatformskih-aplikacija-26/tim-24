@@ -33,9 +33,16 @@ jobs:
         with:
           python-version: '3.13'
       - run: flutter pub get
-      - run: dart format --output=none --set-exit-if-changed packages apps/server apps/mobile/lib apps/mobile/test apps/mobile/integration_test apps/backoffice/lib apps/backoffice/test apps/backoffice/integration_test apps/public_web/lib apps/public_web/bin apps/public_web/test services/api tool
+      - run: dart format --output=none --set-exit-if-changed packages plugins apps/server apps/mobile/lib apps/mobile/test apps/mobile/tool apps/mobile/integration_test apps/backoffice/lib apps/backoffice/test apps/backoffice/integration_test apps/public_web/lib apps/public_web/bin apps/public_web/test services/api tool
       - run: flutter analyze --fatal-infos
       - run: dart test packages/domain/test packages/hedrion_contract/test packages/hedrion_mapping/test packages/blocs/test packages/hedrion_api_client/test services/api/test apps/public_web/test
+      - name: Shared Dart tests in Chrome
+        run: |
+          for package in domain hedrion_contract hedrion_mapping blocs hedrion_api_client; do
+            (cd "packages/$package" && dart test -p chrome)
+          done
+      - run: flutter test
+        working-directory: plugins/hedrion_gpu
       - run: flutter test
         working-directory: apps/mobile
       - run: flutter test
@@ -44,9 +51,9 @@ jobs:
         working-directory: packages/platform_session
       - run: python -m unittest discover -s tests -v
         working-directory: services/gpu_worker
-      - run: flutter build web --release --dart-define=HEDRION_MODE=api
+      - run: flutter build web --release
         working-directory: apps/mobile
-      - run: flutter build web --release --dart-define=HEDRION_MODE=api
+      - run: flutter build web --release
         working-directory: apps/backoffice
   windows:
     runs-on: windows-latest
@@ -59,7 +66,7 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: flutter build windows --release --dart-define=HEDRION_MODE=api
+      - run: flutter build windows --release
         working-directory: apps/backoffice
   android:
     runs-on: ubuntu-latest
@@ -72,5 +79,5 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: flutter build apk --debug --dart-define=HEDRION_MODE=api
+      - run: flutter build apk --debug
         working-directory: apps/mobile

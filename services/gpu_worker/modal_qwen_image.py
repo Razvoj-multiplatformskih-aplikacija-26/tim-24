@@ -69,7 +69,7 @@ _pipeline = None
 
 @app.function(image=image, gpu=GPU, cpu=4, memory=65536,
               volumes={"/models": volume}, timeout=900,
-              min_containers=0, max_containers=1, scaledown_window=30,
+              min_containers=0, max_containers=1, single_use_containers=True,
               retries=0)
 def generate(payload: dict) -> dict:
     """Generate one reference PNG; exact Turbo sampling sigmas load from weights."""

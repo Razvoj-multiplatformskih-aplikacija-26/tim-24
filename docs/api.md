@@ -8,7 +8,7 @@ Iz čistog klona kopirati `.env.example` u `.env`, pa iz korena pokrenuti `docke
 
 Za host Dart proces izvesti promenljive u okruženje i iz `apps/server` pokrenuti `dart run bin/server.dart`. `DATABASE_URL` mora pokazivati na host port baze, a host fake worker koristi `http://127.0.0.1:8091`; Compose server koristi interna imena `postgres` i `worker`. Relativne host putanje za migraciju i seed računaju se od serverskog app direktorijuma. Pojedinosti su u [isporuci](deployment.md).
 
-Browser studio koristi port 8082, backoffice 8083 i API `http://localhost:8080`. Android emulator koristi `http://10.0.2.2:8080`. Flutter bira API preko `HEDRION_MODE=api` i `HEDRION_API_URL`, bez izmene koda. Browser UI i API treba da koriste isto lokalno ime hosta zbog SameSite cookie-ja.
+Browser studio koristi port 8082, backoffice 8083 i API `http://localhost:8080`. Android emulator koristi `http://10.0.2.2:8080`. Adresa se može promeniti preko `HEDRION_API_URL`. Browser UI i API treba da koriste isto lokalno ime hosta zbog SameSite cookie-ja.
 
 ## Zajednički ugovor i mapiranje
 
@@ -72,11 +72,14 @@ Odbijena Bloc mutacija zadržava objašnjenje i ponovo učitava podatke. Zakasne
 
 | Metod i putanja | Ugovor |
 |---|---|
-| `GET /assets?cursor=<id>&limit=100` | `{assets:[AssetDto],nextCursor:string|null}`, samo sopstveni modeli |
+| `GET /assets?cursor=<id>&limit=100` | `{assets:[AssetDto],nextCursor:string|null}`, sopstveni i modeli podeljeni sa prijavljenim kreatorom |
 | `POST /assets` | `{title,description?,category?,tags?,projectId?}` → model |
 | `GET /assets/:id` | jedan model, tuđi privatni ID daje 404 |
 | `PATCH /assets/:id` | `{baseRevision,title?,description?,favorite?,category?,tags?,projectId?}` |
 | `DELETE /assets/:id` | `{baseRevision}` → `{deleted:true}`, aktivni posao sprečava brisanje |
+| `GET /assets/:id/collaborators` | Vlasnik dobija `{collaborators:[{id,displayName,email}]}` |
+| `POST /assets/:id/collaborators` | `{email}` daje pristup registrovanom aktivnom kreatoru i vraća ažuriranu listu |
+| `DELETE /assets/:id/collaborators/:editor` | Ukida pristup po ID-u korisnika i vraća ažuriranu listu |
 | `POST /assets/:id/transition` | `{target,baseRevision,reason?}`, zajednička pravila prelaza |
 | `GET /projects` | `{projects:[{id,ownerId,name,revision}]}` |
 | `POST /projects` | `{name}` → projekat |
@@ -84,11 +87,13 @@ Odbijena Bloc mutacija zadržava objašnjenje i ponovo učitava podatke. Zakasne
 
 `AssetDto` opisuje `id,ownerId,title,description,category,projectId,tags,favorite,lifecycle,createdAt,updatedAt,revision,outputFileId,previewFileId,rejectionReason,allowDownload,license`. Osam stanja su `draft,queued,generating,ready,pendingReview,published,failed,rejected`.
 
+Kreator koji poseduje model jedini upravlja saradnicima. Imejl se poredi bez spoljnih razmaka i razlike između velikih i malih slova. Greške su `invalidCollaboratorEmail`, `cannotShareWithSelf` i `collaboratorUnavailable`. Promene dozvola ne menjaju reviziju sadržaja i ponovljeno dodavanje istog korisnika ostavlja jedan zapis. `shared` označava deljeni model. Saradnik dobija `ownerName` i može da menja samo `title`, `description` i `favorite`. Projekat, identifikatori fajlova i razlog odbijanja su skriveni.
+
 Vlasništvo potiče iz sesije. Klijentski `ownerId`, `role`, proizvoljna revizija ili lifecycle nisu dozvola za upis. Domain `validateAssetOwnership` štiti privatne akcije; moderator privatnim fajlovima pristupa samo kroz dozvoljeni prijavljeni snimak.
 
 Privatna lista koristi stabilan redosled po ID-u. `limit` je 1–100; `nextCursor` je poslednji ID kada postoji nastavak, inače `null`. Adapter učitava sve stranice i ne potvrđuje delimičnu listu pri neispravnom/ponovljenom cursor-u.
 
-Za mutacije je obavezan `baseRevision`; `If-Match: "3"` može ga zameniti na podržanim revision rutama. Konflikt ne prepisuje novije stanje. PATCH podržava `Idempotency-Key`: isti ključ i sadržaj vraćaju originalni rezultat, a promenjen sadržaj ili drugi model daju 409.
+Za izmene sadržaja modela obavezan je `baseRevision`; `If-Match: "3"` može ga zameniti na podržanim revision rutama. Konflikt ne prepisuje novije stanje. PATCH podržava `Idempotency-Key`: isti ključ i sadržaj vraćaju originalni rezultat, a promenjen sadržaj ili drugi model daju 409.
 
 ## Fajlovi
 
@@ -167,7 +172,7 @@ Moderator može preuzeti samo GLB/preview iz prijavljenog snimka, uključujući 
 
 `GET /public/assets?q=&category=&cursor=&limit=24` vraća `{assets:[PublicAssetDto]}`; `GET /public/assets/:slug` javni detalj, a `GET /public/categories` kategorije. Javni model sadrži `slug,title,description,category,tags,license,allowDownload,author,format,lifecycle:"published",status:"approved",previewUrl,downloadUrl?`. Nema imejl, privatne ID-jeve ili storage putanju. Jaspr čita samo ove anonimne rute.
 
-`POST /sync/operations` prima `{operations:[{clientOperationId,entityId,baseRevision,payload,idempotencyKey?}]}`. Operacije su nezavisne i idempotentne. Rezultat je `{results:[{clientOperationId,id,status:"applied",asset}]}` ili pojedinačni conflict/failed sa kodom i podacima greške. Konflikt ne briše lokalnu izmenu niti noviju serversku reviziju.
+`POST /sync/operations` prima `{operations:[{clientOperationId,entityId,baseRevision,payload,idempotencyKey?}]}`. Operacije su nezavisne i idempotentne. Rezultat je `{results:[{clientOperationId,id,status:"applied",asset}]}` ili pojedinačni conflict/failed sa kodom i podacima greške. Android šalje po jednu operaciju sa zaglavljem `Idempotency-Key`. Kod odbijanja odgovor može sadržati trenutno dostupni `asset`. Klijent skida odbijeni upis iz reda, prikazuje serversko stanje i čuva obaveštenje. Pravila i provere su u [KT3](kt3.md).
 
 ## Skladište i oporavak
 

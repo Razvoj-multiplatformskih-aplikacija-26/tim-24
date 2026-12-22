@@ -72,7 +72,7 @@ class WorkerApplication:
         self._permits = threading.BoundedSemaphore(max_concurrency)
         self._lock = threading.Lock()
         self._active: set[str] = set()
-        self._results: OrderedDict[str, tuple[str, dict[str, Any]]] = OrderedDict()
+        self._results: OrderedDict[str, tuple[str, dict[str, Any], int]] = OrderedDict()
         self._cached_bytes = 0
 
     def generate(self, data: Any) -> dict[str, Any]:
@@ -90,20 +90,26 @@ class WorkerApplication:
                 raise WorkerError("WorkerBusy", 503)
             self._active.add(request.job_id)
         try:
-            output = self.provider.generate(request)
-            if output.job_id != request.job_id:
-                raise WorkerError("ProviderJobMismatch", 502)
-            validate_glb(output.model)
-            validate_image_header(output.preview)
-            result = output.to_json()
-            result_bytes = len(result["modelBase64"]) + len(result["previewBase64"])
+            if request.input_type == "text_to_image":
+                if not isinstance(self.provider, FakeGenerationProvider):
+                    raise WorkerError("UnsupportedInputType")
+                result = self.provider.generate_image(request)
+            else:
+                output = self.provider.generate(request)
+                if output.job_id != request.job_id:
+                    raise WorkerError("ProviderJobMismatch", 502)
+                validate_glb(output.model)
+                validate_image_header(output.preview)
+                result = output.to_json()
+            result_bytes = sum(len(value) for key, value in result.items()
+                               if key.endswith("Base64"))
             with self._lock:
                 if result_bytes <= 32_000_000:
-                    self._results[request.job_id] = (fingerprint, result)
+                    self._results[request.job_id] = (fingerprint, result, result_bytes)
                     self._cached_bytes += result_bytes
                     while len(self._results) > 128 or self._cached_bytes > 32_000_000:
-                        _, (_, evicted) = self._results.popitem(last=False)
-                        self._cached_bytes -= len(evicted["modelBase64"]) + len(evicted["previewBase64"])
+                        _, (_, _, evicted_bytes) = self._results.popitem(last=False)
+                        self._cached_bytes -= evicted_bytes
             return result
         finally:
             with self._lock:

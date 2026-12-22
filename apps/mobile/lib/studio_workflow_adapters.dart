@@ -108,7 +108,9 @@ class HttpStudioWorkflows implements StudioWorkflows {
   @override
   Future<Uint8List> download(Asset asset) => client.download(asset);
   @override
-  Future<Uint8List> fetchPreview(Asset asset) => client.fetchPreview(asset);
+  Future<Uint8List> fetchPreview(Asset asset) =>
+      offline?.preview(asset, () => client.fetchPreview(asset)) ??
+      client.fetchPreview(asset);
 }
 
 class MemoryStudioWorkflows implements StudioWorkflows {

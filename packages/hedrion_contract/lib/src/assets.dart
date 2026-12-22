@@ -15,8 +15,11 @@ final class AssetDto {
     this.projectId,
     List<String> tags = const [],
     this.favorite = false,
+    this.shared = false,
+    this.ownerName,
     this.revision = 1,
     this.outputFileId,
+    this.outputMime,
     this.previewFileId,
     this.rejectionReason,
     this.submissionId,
@@ -25,9 +28,12 @@ final class AssetDto {
   }) : tags = List.unmodifiable(tags);
   final String id, ownerId, title, lifecycle, description, category, license;
   final String? projectId, outputFileId, previewFileId, rejectionReason;
+  final String? outputMime;
   final String? submissionId;
   final DateTime createdAt, updatedAt;
   final List<String> tags;
+  final bool shared;
+  final String? ownerName;
   final bool favorite, allowDownload;
   final int revision;
   factory AssetDto.fromJson(JsonObject json) => AssetDto(
@@ -42,8 +48,11 @@ final class AssetDto {
     projectId: optionalString(json, 'projectId'),
     tags: strings(json, 'tags'),
     favorite: boolean(json, 'favorite'),
+    shared: boolean(json, 'shared'),
+    ownerName: optionalString(json, 'ownerName'),
     revision: integer(json, 'revision', fallback: 1),
     outputFileId: optionalString(json, 'outputFileId'),
+    outputMime: optionalString(json, 'outputMime'),
     previewFileId: optionalString(json, 'previewFileId'),
     rejectionReason: optionalString(json, 'rejectionReason'),
     submissionId: optionalString(json, 'submissionId'),
@@ -59,11 +68,14 @@ final class AssetDto {
     'projectId': projectId,
     'tags': tags,
     'favorite': favorite,
+    if (shared) 'shared': true,
+    if (ownerName != null) 'ownerName': ownerName,
     'lifecycle': lifecycle,
     'createdAt': createdAt.toUtc().toIso8601String(),
     'updatedAt': updatedAt.toUtc().toIso8601String(),
     'revision': revision,
     'outputFileId': outputFileId,
+    if (outputMime != null) 'outputMime': outputMime,
     'previewFileId': previewFileId,
     'rejectionReason': rejectionReason,
     if (submissionId != null) 'submissionId': submissionId,
@@ -201,5 +213,34 @@ final class PublicAssetDto {
     'allowDownload': allowDownload,
     if (previewUrl != null) 'previewUrl': previewUrl,
     if (modelUrl != null) 'modelUrl': modelUrl,
+  };
+}
+
+/// Only the model owner can read these contact details.
+final class CollaboratorDto {
+  const CollaboratorDto({
+    required this.id,
+    required this.displayName,
+    required this.email,
+  });
+  final String id, displayName, email;
+
+  factory CollaboratorDto.fromJson(JsonObject json) => CollaboratorDto(
+    id: string(json, 'id'),
+    displayName: string(json, 'displayName'),
+    email: string(json, 'email'),
+  );
+  JsonObject toJson() => {'id': id, 'displayName': displayName, 'email': email};
+}
+
+final class CollaboratorsDto {
+  CollaboratorsDto(Iterable<CollaboratorDto> collaborators)
+    : collaborators = List.unmodifiable(collaborators);
+  final List<CollaboratorDto> collaborators;
+  factory CollaboratorsDto.fromJson(JsonObject json) => CollaboratorsDto(
+    objects(json, 'collaborators').map(CollaboratorDto.fromJson),
+  );
+  JsonObject toJson() => {
+    'collaborators': collaborators.map((c) => c.toJson()).toList(),
   };
 }

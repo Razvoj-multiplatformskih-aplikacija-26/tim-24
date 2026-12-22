@@ -165,7 +165,8 @@ class _Acceptance {
             (asset) => asset.ownerId.value == creator.user?['id'],
           ) &&
           secondAssets.every(
-            (asset) => asset.ownerId.value == otherCreator.user?['id'],
+            (asset) =>
+                asset.shared || asset.ownerId.value == otherCreator.user?['id'],
           ),
     );
     await _pagination(firstAssets.length);

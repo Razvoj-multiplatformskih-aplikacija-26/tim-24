@@ -63,9 +63,10 @@ final class SyncResultDto {
   const SyncResultDto.rejected(
     this.clientOperationId,
     this.status,
-    ApiErrorDto value,
-  ) : asset = null,
-      error = value;
+    ApiErrorDto value, {
+    AssetDto? current,
+  }) : asset = current,
+       error = value;
 
   final String? clientOperationId;
   final String status;
@@ -78,7 +79,14 @@ final class SyncResultDto {
     final status = string(json, 'status');
     return status == 'applied'
         ? SyncResultDto.applied(id, AssetResponseDto.fromJson(json).asset)
-        : SyncResultDto.rejected(id, status, ApiErrorDto.fromJson(json));
+        : SyncResultDto.rejected(
+            id,
+            status,
+            ApiErrorDto.fromJson(json),
+            current: json['asset'] is Map
+                ? AssetResponseDto.fromJson(json).asset
+                : null,
+          );
   }
 
   JsonObject toJson() => {

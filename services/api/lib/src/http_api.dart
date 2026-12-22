@@ -237,6 +237,22 @@ class HttpApi {
       final id = r.pathParameters.raw[#id]!;
       return response(200, await service.getAsset(await user(r), id));
     });
+    router.get('/api/v1/assets/:id/collaborators', (Request r) async {
+      final list = await service.collaborators(
+          await user(r), r.pathParameters.raw[#id]!);
+      return response(200, list.toJson());
+    });
+    router.post('/api/v1/assets/:id/collaborators', (Request r) async {
+      final list = await service.addCollaborator(await user(r),
+          r.pathParameters.raw[#id]!, text(await body(r), 'email'));
+      return response(200, list.toJson());
+    });
+    router.delete('/api/v1/assets/:id/collaborators/:editor',
+        (Request r) async {
+      final list = await service.removeCollaborator(await user(r),
+          r.pathParameters.raw[#id]!, r.pathParameters.raw[#editor]!);
+      return response(200, list.toJson());
+    });
     router.patch('/api/v1/assets/:id', (Request r) async {
       final id = r.pathParameters.raw[#id]!;
       return response(
@@ -262,7 +278,7 @@ class HttpApi {
     router.post('/api/v1/assets/:id/upload-url', (Request r) async {
       final id = r.pathParameters.raw[#id]!;
       final identity = await user(r), input = await body(r);
-      await service.getAsset(identity, id);
+      await service.getOwnedAsset(identity, id);
       final length = input['byteLength'];
       if (length is! int ||
           length <= 0 ||
@@ -288,12 +304,12 @@ class HttpApi {
     router.get('/api/v1/assets/:id/download-url', (Request r) async {
       final id = r.pathParameters.raw[#id]!;
       final identity = await user(r),
-          asset = await service.getAsset(identity, id);
-      final fileId = asset['outputFileId'];
+          asset = await service.getOwnedAsset(identity, id);
+      final fileId = asset.outputFileId;
       if (fileId == null) {
         throw const ApiFailure(404, 'missingOutput', 'Model nema rezultat.');
       }
-      final info = await service.fileInfo(identity, fileId as String);
+      final info = await service.fileInfo(identity, fileId);
       return response(
           200,
           DownloadLinkDto(
@@ -440,11 +456,30 @@ class HttpApi {
         try {
           text(input, 'entityId');
           final op = SyncAssetOperationDto.fromJson(input);
-          final asset = await service.updateAsset(
-              identity, op.entityId, op.toAssetPatch(),
-              key: op.idempotencyKey ?? op.clientOperationId);
-          results.add(
-              SyncResultDto.applied(operationId, AssetDto.fromJson(asset)));
+          final header = r.header('idempotency-key');
+          final operationKey = header ?? op.idempotencyKey ?? operationId;
+          if (operationKey == null ||
+              operationKey.length < 8 ||
+              operationKey.length > 200 ||
+              (header != null && operations.length != 1) ||
+              (op.idempotencyKey != null &&
+                  op.idempotencyKey != operationKey)) {
+            throw const ApiFailure(
+                422, 'invalidIdempotencyKey', 'Neispravan ključ operacije.');
+          }
+          // KT2 batch messages used 'id' and shared PATCH's replay namespace.
+          if (input.containsKey('id') &&
+              operationId != null &&
+              header == null) {
+            final asset = await service.updateAsset(
+                identity, op.entityId, op.toAssetPatch(),
+                key: operationKey);
+            results.add(
+                SyncResultDto.applied(operationId, AssetDto.fromJson(asset)));
+          } else {
+            results.add(
+                await service.syncOperation(identity, op, operationKey, input));
+          }
         } on ApiFailure catch (error) {
           results.add(SyncResultDto.rejected(operationId,
               error.status == 409 ? 'conflict' : 'failed', error.toDto()));
@@ -673,6 +708,15 @@ class HttpApi {
       }
     }
 
+    final extension = switch (info['mime']) {
+      'model/gltf-binary' => 'glb',
+      'image/png' => 'png',
+      _ => 'jpg',
+    };
+    final disposition = switch (info['kind']) {
+      'model' || 'image' => 'attachment',
+      _ => 'inline',
+    };
     return Response(status,
         body: Body.fromDataStream(stream().map(Uint8List.fromList),
             contentLength: end - start + 1,
@@ -683,7 +727,7 @@ class HttpApi {
           'accept-ranges': 'bytes',
           if (status == 206) 'content-range': 'bytes $start-$end/$length',
           'content-disposition':
-              '${info['kind'] == 'model' ? 'attachment' : 'inline'}; filename="hedrion-${info['id']}.${info['kind'] == 'model' ? 'glb' : info['mime'] == 'image/png' ? 'png' : 'jpg'}"'
+              '$disposition; filename="hedrion-${info['id']}.$extension"'
         }));
   }
 

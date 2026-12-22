@@ -42,7 +42,7 @@ class GenerationInput:
         if any(not isinstance(v, str) or not _ID.fullmatch(v) for v in (job_id, owner_id)):
             raise WorkerError("InvalidIdentifier")
         input_type = data.get("inputType", "image_to_3d")
-        if input_type not in ("image_to_3d", "text_to_3d"):
+        if input_type not in ("image_to_3d", "text_to_3d", "text_to_image"):
             raise WorkerError("UnsupportedInputType")
         prompt = data.get("sourcePrompt")
         if prompt is not None and (not isinstance(prompt, str) or len(prompt) > 2000):
@@ -59,8 +59,10 @@ class GenerationInput:
             validate_image_header(image)
         if input_type == "image_to_3d" and image is None:
             raise WorkerError("SourceImageRequired")
-        if input_type == "text_to_3d" and (prompt is None or not prompt.strip()):
+        if input_type != "image_to_3d" and (prompt is None or not prompt.strip()):
             raise WorkerError("SourcePromptRequired")
+        if input_type == "text_to_image" and len(prompt.strip()) < 3:
+            raise WorkerError("InvalidPrompt")
         return cls(job_id, owner_id, input_type, image, prompt)
 
 
@@ -213,10 +215,26 @@ def cube_glb(color: tuple[int, int, int]) -> bytes:
 class FakeGenerationProvider:
     name = "fake"
 
+    @staticmethod
+    def _color(request: GenerationInput) -> tuple[int, int, int]:
+        digest = hashlib.sha256((request.source_image or b"") +
+                                (request.source_prompt or "").encode()).digest()
+        red, green, blue = (75 + channel % 150 for channel in digest[:3])
+        return red, green, blue
+
+    def generate_image(self, request: GenerationInput) -> dict[str, Any]:
+        png = preview_png(self._color(request))
+        return {
+            "jobId": request.job_id, "provider": self.name,
+            "imageBase64": base64.b64encode(png).decode("ascii"),
+            "imageMime": "image/png",
+            "metadata": {"demo": True},
+            "metrics": {"output_size_bytes": len(png), "gpu_type": "none"},
+        }
+
     def generate(self, request: GenerationInput) -> GenerationOutput:
         started = time.monotonic()
-        seed = hashlib.sha256((request.source_image or b"") + (request.source_prompt or "").encode()).digest()
-        color = tuple(75 + channel % 150 for channel in seed[:3])
+        color = self._color(request)
         model, preview = cube_glb(color), preview_png(color)
         validate_glb(model)
         return GenerationOutput(request.job_id, self.name, model, preview,

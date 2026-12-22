@@ -28,6 +28,7 @@ MODEL_APPS = {
     "hunyuan3d_21": "hedrion-hunyuan3d",
     "trellis2": "hedrion-trellis2",
 }
+QWEN_IMAGE_MODEL = "qwen_image_21_turbo"
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
@@ -39,8 +40,10 @@ class JobStore(Protocol):
 
 def validate_payload(data: Any) -> dict[str, Any]:
     request = GenerationInput.from_json(data)
-    provider = data.get("modelProvider", "spar3d")
-    if not isinstance(provider, str) or provider not in MODEL_APPS:
+    allowed_models = (QWEN_IMAGE_MODEL,) if request.input_type == "text_to_image" else MODEL_APPS
+    default_model = QWEN_IMAGE_MODEL if request.input_type == "text_to_image" else "spar3d"
+    provider = data.get("modelProvider", default_model)
+    if not isinstance(provider, str) or provider not in allowed_models:
         raise WorkerError("UnsupportedModel", 422)
     seed = data.get("seed", 42)
     if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 2**32:
@@ -130,23 +133,30 @@ class GatewayController:
 
 
 def execute_pipeline(payload: dict[str, Any], invoke: Callable[[str, dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
-    """Compose text → reference PNG → 3D without involving a client session."""
+    """Generate a PNG or a GLB without involving a client session."""
     payload = validate_payload(payload)
     started = time.monotonic()
     reference = None
     image_payload = dict(payload)
-    if payload["inputType"] == "text_to_3d":
+    if payload["inputType"] != "image_to_3d":
         reference = invoke("hedrion-qwen-image", {
             "jobId": payload["jobId"], "ownerId": payload["ownerId"],
             "sourcePrompt": payload["sourcePrompt"], "seed": payload["seed"],
         })
         if reference.get("jobId") != payload["jobId"]:
             raise WorkerError("ProviderJobMismatch", 502)
+        if reference.get("provider") != QWEN_IMAGE_MODEL:
+            raise WorkerError("ProviderModelMismatch", 502)
         try:
             image_bytes = base64.b64decode(reference["imageBase64"], validate=True)
             validate_image_header(image_bytes)
-        except (KeyError, ValueError) as exc:
+            if not image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("Expected a PNG from Qwen")
+        except (KeyError, TypeError, ValueError) as exc:
             raise WorkerError("InvalidReferenceImage", 502) from exc
+        if payload["inputType"] == "text_to_image":
+            return {**reference, "metrics": {**reference.get("metrics", {}),
+                    "pipeline_elapsed_ms": round((time.monotonic() - started) * 1000)}}
         image_payload.update(inputType="image_to_3d", sourceImageBase64=reference["imageBase64"])
     output = invoke(MODEL_APPS[payload["modelProvider"]], image_payload)
     if output.get("jobId") != payload["jobId"]:
@@ -220,7 +230,7 @@ else:
         @web.get("/health")
         def health():
             return {"status": "ok", "provider": "modal", "models": list(MODEL_APPS),
-                    "referenceImageProvider": "qwen_image_21_turbo"}
+                    "referenceImageProvider": QWEN_IMAGE_MODEL}
 
         async def parse(request: Request) -> dict:
             if request.headers.get("content-type", "").split(";")[0] != "application/json":
